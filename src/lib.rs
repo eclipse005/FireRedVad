@@ -1,10 +1,14 @@
+pub mod aed;
 pub mod audio;
 pub mod cli;
 pub mod cmvn;
 pub mod fbank;
 pub mod model;
 pub mod postprocess;
+pub mod stream_vad;
 pub mod vad;
 
-pub use postprocess::{VadConfig, VadOutput};
+pub use aed::{Aed, AedConfig, AedOutput};
+pub use postprocess::{StreamVadConfig, VadConfig, VadOutput};
+pub use stream_vad::{StreamVad, StreamVadOutput};
 pub use vad::Vad;

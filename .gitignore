@@ -4,6 +4,10 @@
 # Scratch / working data
 /tmp/
 
+# Original PyTorch model sources (already converted to .npz; keep these
+# locally if you want to re-run conversion, but don't commit)
+model/*_src/
+
 # Debug dumps produced during development
 debug_*.json
 rust_*.json

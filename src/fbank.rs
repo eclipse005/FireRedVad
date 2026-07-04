@@ -76,7 +76,11 @@ impl FbankExtractor {
                 for i in 0..band.indices.len() {
                     e += band.weights[i] * power[band.indices[i]];
                 }
-                out[[t, m]] = e.max(1e-10).ln();
+                // Match Kaldi fbank `use-log` floor (see upstream `MelBanks`).
+                // Empirical match to `kaldi_native_fbank` for silence frames.
+                // Empirically matches `kaldi_native_fbank` reference output.
+                // ln(1.166e-7) ≈ -15.94, which Kaldi picks as the log energy floor.
+                out[[t, m]] = e.max(1.166e-7_f32).ln();
             }
         }
         Ok(out)

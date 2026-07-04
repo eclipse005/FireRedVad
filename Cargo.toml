@@ -1,11 +1,27 @@
 [package]
 name = "fireredvad"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2024"
 
 [[bin]]
 name = "fireredvad"
 path = "src/main.rs"
+
+[[example]]
+name = "dump_rust_probs"
+path = "examples/dump_rust_probs.rs"
+
+[[example]]
+name = "dump_rust_feats"
+path = "examples/dump_rust_feats.rs"
+
+[[example]]
+name = "pipeline_vad_aed"
+path = "examples/pipeline_vad_aed.rs"
+
+[[example]]
+name = "dump_stream_vad_frames"
+path = "examples/dump_stream_vad_frames.rs"
 
 [profile.release]
 # Cross-CPU-friendly build tuning. No target-cpu is pinned here so the binary

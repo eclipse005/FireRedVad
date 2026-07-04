@@ -11,7 +11,7 @@ use crate::fbank::FbankExtractor;
 use crate::model::DetectModel;
 use crate::postprocess::{VadConfig, VadOutput, decision_to_segment, process_probs};
 use anyhow::Result;
-use ndarray::{Array1, Array2, s};
+use ndarray::{Array2, s};
 use rayon::prelude::*;
 use std::path::Path;
 
@@ -45,6 +45,14 @@ impl Vad {
     /// All model assets (weights, CMVN, metadata) are compiled into the
     /// binary, so this needs no external files.
     pub fn new() -> Result<Self> {
+        Self::from_pretrained()
+    }
+
+    /// API-compatible alias for [`Self::new`]. Matches
+    /// `FireRedVad.from_pretrained(model_dir, config)` in the upstream
+    /// Python implementation — `model_dir` is accepted-but-ignored here
+    /// because weights are compiled into the binary.
+    pub fn from_pretrained() -> Result<Self> {
         let model = DetectModel::from_embedded(EMBED_MODEL_META, EMBED_WEIGHTS_NPZ)?;
         let cmvn = Cmvn::from_json_str(EMBED_CMVN_JSON)?;
         // The fbank output dimension must match the model's input dimension.
@@ -106,7 +114,9 @@ impl Vad {
         let mut feat = self.fbank.extract(samples_16k_mono)?;
         self.cmvn.apply(&mut feat)?;
 
-        let probs = self.forward_chunked(&feat, chunk)?;
+        let probs2d = self.forward_chunked(&feat, chunk)?;
+        // VAD model has odim=1; we still rely on the first column.
+        let probs = probs2d.column(0).to_owned();
         let decisions = process_probs(probs.as_slice().unwrap_or(&[]), cfg);
         let segments = decision_to_segment(&decisions, Some(dur));
 
@@ -123,27 +133,30 @@ impl Vad {
     ///
     /// Chunks are independent (each runs a full forward pass over its own
     /// rows), so they are safe to run in parallel. Each chunk produces its own
-    /// owned probability vector; we collect them in order and concatenate, so
-    /// the final result is identical to a single serial forward pass.
-    fn forward_chunked(&self, feat: &Array2<f32>, chunk_max_frame: usize) -> Result<Array1<f32>> {
+    /// owned probability matrix [chunk_T, odim]; we collect them in order and
+    /// concatenate vertically, so the final result is identical to a single
+    /// serial forward pass.
+    fn forward_chunked(&self, feat: &Array2<f32>, chunk_max_frame: usize) -> Result<Array2<f32>> {
         if feat.nrows() <= chunk_max_frame {
             return Ok(self.model.forward(feat));
         }
         let total = feat.nrows();
         let start_offsets: Vec<usize> = (0..total).step_by(chunk_max_frame).collect();
-        let per_chunk: Vec<Array1<f32>> = start_offsets
+        let per_chunk: Vec<Array2<f32>> = start_offsets
             .into_par_iter()
-            .map(|start| -> Array1<f32> {
+            .map(|start| -> Array2<f32> {
                 let end = (start + chunk_max_frame).min(total);
                 let chunk = feat.slice(s![start..end, ..]).to_owned();
                 self.model.forward(&chunk)
             })
             .collect();
-        let cap = per_chunk.iter().map(|c| c.len()).sum();
-        let mut out = Vec::<f32>::with_capacity(cap);
+        let total_t: usize = per_chunk.iter().map(|c| c.nrows()).sum();
+        let odim = per_chunk.first().map(|c| c.ncols()).unwrap_or(1);
+        let mut owned: Vec<f32> = Vec::with_capacity(total_t * odim);
         for c in per_chunk {
-            out.extend(c.iter().copied());
+            owned.extend(c.iter().copied());
         }
-        Ok(Array1::from_vec(out))
+        Ok(Array2::from_shape_vec((total_t, odim), owned)
+            .expect("concatenated shape must match"))
     }
 }
