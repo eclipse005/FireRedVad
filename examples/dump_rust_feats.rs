@@ -2,7 +2,8 @@ use fireredvad::aed::Aed;
 use std::path::PathBuf;
 
 fn main() -> anyhow::Result<()> {
-    let wav: PathBuf = std::env::args().nth(1)
+    let wav: PathBuf = std::env::args()
+        .nth(1)
         .expect("usage: dump_feats <wav>")
         .into();
     let which = std::env::args().nth(2).unwrap_or_else(|| "post".into());

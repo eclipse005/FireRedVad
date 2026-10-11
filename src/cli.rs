@@ -5,9 +5,7 @@
 //! `FireRedAed.detect`, and `FireRedStreamVad.detect_full` respectively.
 
 use crate::aed::{Aed, AedConfig, AedOutput};
-use crate::postprocess::{
-    FUNASR_OFFLINE_SCHEDULE, StreamVadConfig, VadConfig, VadOutput,
-};
+use crate::postprocess::{FUNASR_OFFLINE_SCHEDULE, StreamVadConfig, VadConfig, VadOutput};
 use crate::stream_vad::{StreamVad, StreamVadOutput};
 use crate::vad::Vad;
 use anyhow::Result;
@@ -214,8 +212,13 @@ fn run_vad(
         },
     };
     let vad = Vad::new()?;
-    let VadOutput { dur, timestamps, wav_path, sample_rate_in, sample_rate_model } =
-        vad.detect_wav_chunked(&wav, &cfg, chunk_max_frame)?;
+    let VadOutput {
+        dur,
+        timestamps,
+        wav_path,
+        sample_rate_in,
+        sample_rate_model,
+    } = vad.detect_wav_chunked(&wav, &cfg, chunk_max_frame)?;
     print_json(&serde_json::json!({
         "dur": dur,
         "timestamps": timestamps,
@@ -252,7 +255,12 @@ fn run_aed(
         chunk_max_frame,
     };
     let aed = Aed::with_config(cfg)?;
-    let AedOutput { dur, event2timestamps, event2ratio, wav_path } = aed.detect_wav(&wav)?;
+    let AedOutput {
+        dur,
+        event2timestamps,
+        event2ratio,
+        wav_path,
+    } = aed.detect_wav(&wav)?;
     print_json(&serde_json::json!({
         "dur": dur,
         "event2timestamps": event2timestamps,
@@ -264,7 +272,14 @@ fn run_aed(
 
 fn run_stream_vad_wav(wav: PathBuf, cfg: StreamVadConfig) -> Result<()> {
     let mut sv = StreamVad::with_config(cfg)?;
-    let (_frames, StreamVadOutput { dur, timestamps, wav_path }) = sv.detect_full(&wav)?;
+    let (
+        _frames,
+        StreamVadOutput {
+            dur,
+            timestamps,
+            wav_path,
+        },
+    ) = sv.detect_full(&wav)?;
     print_json(&serde_json::json!({
         "dur": dur,
         "timestamps": timestamps,
@@ -356,8 +371,7 @@ fn run_stream_vad_stdin(cfg: StreamVadConfig, pad_trailing: bool) -> Result<()> 
         eprintln!(
             "note: {} trailing samples (need 160 for one more detection, {} for wav-mode). \
              Re-run with --pad-trailing to pad to silence.",
-            leftover_samples,
-            shift_samples
+            leftover_samples, shift_samples
         );
     }
 

@@ -30,14 +30,12 @@ const EMBED_AED_META: &[u8] = include_bytes!(concat!(
 ));
 const EMBED_AED_CMVN_JSON: &str =
     include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/model/aed/cmvn.json"));
-const EMBED_AED_WEIGHTS_NPZ: &[u8] =
-    include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/model/aed/weights.npz"));
+const EMBED_AED_WEIGHTS_NPZ: &[u8] = include_bytes!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/model/aed/weights.npz"
+));
 
-pub const IDX2EVENT: [(&str, &str); 3] = [
-    ("0", "speech"),
-    ("1", "singing"),
-    ("2", "music"),
-];
+pub const IDX2EVENT: [(&str, &str); 3] = [("0", "speech"), ("1", "singing"), ("2", "music")];
 
 /// Per-event tuning. Mirrors `FireRedAedConfig` upstream.
 #[derive(Debug, Clone)]

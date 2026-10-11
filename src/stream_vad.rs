@@ -14,11 +14,9 @@
 
 use crate::audio::read_wav_and_resample_to_16k;
 use crate::cmvn::Cmvn;
-use crate::fbank::{FbankExtractor, FRAME_LENGTH_SAMPLES};
+use crate::fbank::{FRAME_LENGTH_SAMPLES, FbankExtractor};
 use crate::model::DetectModel;
-use crate::postprocess::{
-    StreamVadConfig, StreamVadFrameResult, StreamVadPostprocessor,
-};
+use crate::postprocess::{StreamVadConfig, StreamVadFrameResult, StreamVadPostprocessor};
 use anyhow::{Result, bail};
 use ndarray::{Array2, s};
 use serde::Serialize;
@@ -28,10 +26,14 @@ const EMBED_SV_META: &[u8] = include_bytes!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/model/stream_vad/weights.npz.meta.json"
 ));
-const EMBED_SV_CMVN_JSON: &str =
-    include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/model/stream_vad/cmvn.json"));
-const EMBED_SV_WEIGHTS_NPZ: &[u8] =
-    include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/model/stream_vad/weights.npz"));
+const EMBED_SV_CMVN_JSON: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/model/stream_vad/cmvn.json"
+));
+const EMBED_SV_WEIGHTS_NPZ: &[u8] = include_bytes!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/model/stream_vad/weights.npz"
+));
 
 /// One-shot streaming voice-activity detector.
 pub struct StreamVad {

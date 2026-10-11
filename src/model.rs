@@ -46,7 +46,9 @@ impl Linear {
         let rhs_cs = w_strides[1];
         let rhs_rs = w_strides[0];
 
-        let ys = y.as_slice_mut().expect("freshly allocated array is contiguous");
+        let ys = y
+            .as_slice_mut()
+            .expect("freshly allocated array is contiguous");
         let lhs_ptr = x.as_ptr();
         let rhs_ptr = self.weight_t.as_ptr();
 
@@ -453,7 +455,10 @@ mod tests {
             [1.3, 1.4, 1.5],
         ];
         let bias = array![0.01f32, 0.02, 0.03];
-        let lin = Linear { weight_t, bias: Some(bias) };
+        let lin = Linear {
+            weight_t,
+            bias: Some(bias),
+        };
         let x = array![
             [1.0f32, 2.0, 3.0, 4.0, 5.0],
             [0.5, 0.5, 0.5, 0.5, 0.5],
@@ -473,7 +478,10 @@ mod tests {
             .zip(y_ref.iter())
             .map(|(a, b)| (a - b).abs())
             .fold(0.0f32, f32::max);
-        assert!(max_diff < 1e-5, "gemm path diverges from ndarray dot: max_diff = {max_diff}");
+        assert!(
+            max_diff < 1e-5,
+            "gemm path diverges from ndarray dot: max_diff = {max_diff}"
+        );
     }
 
     #[test]

@@ -3,10 +3,12 @@ use fireredvad::stream_vad::StreamVad;
 use std::path::PathBuf;
 
 fn main() -> anyhow::Result<()> {
-    let wav: PathBuf = std::env::args().nth(1)
+    let wav: PathBuf = std::env::args()
+        .nth(1)
         .expect("usage: dump_stream_vad_frames <wav>")
         .into();
-    let out_path: PathBuf = std::env::args().nth(2)
+    let out_path: PathBuf = std::env::args()
+        .nth(2)
         .map(PathBuf::from)
         .unwrap_or_else(|| "rust_stream_frames.bin".into());
     let mut sv = StreamVad::from_pretrained()?;
@@ -25,6 +27,11 @@ fn main() -> anyhow::Result<()> {
         bytes.extend_from_slice(&f.speech_end_frame.to_le_bytes());
     }
     std::fs::write(&out_path, &bytes)?;
-    println!("wrote {} frames ({} bytes) to {}", frames.len(), bytes.len(), out_path.display());
+    println!(
+        "wrote {} frames ({} bytes) to {}",
+        frames.len(),
+        bytes.len(),
+        out_path.display()
+    );
     Ok(())
 }

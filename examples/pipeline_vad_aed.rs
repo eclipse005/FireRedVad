@@ -32,9 +32,21 @@ fn main() -> anyhow::Result<()> {
     let aed_out = aed.detect_wav(&wav)?;
 
     // AED speech timeline → flat set of AED-confirmed speech frame intervals.
-    let speech_aed = aed_out.event2timestamps.get("speech").cloned().unwrap_or_default();
-    let singing_aed = aed_out.event2timestamps.get("singing").cloned().unwrap_or_default();
-    let music_aed = aed_out.event2timestamps.get("music").cloned().unwrap_or_default();
+    let speech_aed = aed_out
+        .event2timestamps
+        .get("speech")
+        .cloned()
+        .unwrap_or_default();
+    let singing_aed = aed_out
+        .event2timestamps
+        .get("singing")
+        .cloned()
+        .unwrap_or_default();
+    let music_aed = aed_out
+        .event2timestamps
+        .get("music")
+        .cloned()
+        .unwrap_or_default();
 
     // Score each VAD segment by how much of it lies in AED-speech vs
     // AED-singing vs AED-music. A VAD segment is "real speech" iff AED

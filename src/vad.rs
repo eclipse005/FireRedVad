@@ -156,7 +156,6 @@ impl Vad {
         for c in per_chunk {
             owned.extend(c.iter().copied());
         }
-        Ok(Array2::from_shape_vec((total_t, odim), owned)
-            .expect("concatenated shape must match"))
+        Ok(Array2::from_shape_vec((total_t, odim), owned).expect("concatenated shape must match"))
     }
 }

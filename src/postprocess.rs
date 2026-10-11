@@ -110,11 +110,7 @@ impl VadPostprocessor {
         split_long_speech_segments(&extended, raw_probs, self.cfg.max_speech_frame)
     }
 
-    pub fn decision_to_segment(
-        &self,
-        decisions: &[i32],
-        wav_dur: Option<f32>,
-    ) -> Vec<(f32, f32)> {
+    pub fn decision_to_segment(&self, decisions: &[i32], wav_dur: Option<f32>) -> Vec<(f32, f32)> {
         let mut segments = Vec::new();
         let mut speech_start: Option<usize> = None;
         for (t, &decision) in decisions.iter().enumerate() {
@@ -134,10 +130,12 @@ impl VadPostprocessor {
         }
         segments
             .into_iter()
-            .map(|(s, e)| (
-                ((s * 1000.0).round() / 1000.0),
-                ((e * 1000.0).round() / 1000.0),
-            ))
+            .map(|(s, e)| {
+                (
+                    ((s * 1000.0).round() / 1000.0),
+                    ((e * 1000.0).round() / 1000.0),
+                )
+            })
             .collect()
     }
 }
@@ -466,7 +464,10 @@ impl StreamVadPostprocessor {
     fn smooth_window_size(&self) -> usize {
         // Python: `pad_start_frame = max(smooth_window_size, pad_start_frame)` so the
         // pad is always at least the smoothing window. We use max here too.
-        self.cfg.smooth_window_size.max(self.cfg.pad_start_frame).max(1)
+        self.cfg
+            .smooth_window_size
+            .max(self.cfg.pad_start_frame)
+            .max(1)
     }
 
     fn apply_threshold(&self, prob: f32) -> i32 {
@@ -579,7 +580,11 @@ pub fn stream_results_to_timestamps(results: &[StreamVadFrameResult]) -> Vec<(f3
         }
     }
     if start != -1 {
-        let last_frame_idx = results.iter().map(|r| r.frame_idx as i64).max().unwrap_or(0);
+        let last_frame_idx = results
+            .iter()
+            .map(|r| r.frame_idx as i64)
+            .max()
+            .unwrap_or(0);
         let end = (last_frame_idx - 1).max(0);
         starts_ends_frame.push((start, end));
     }
@@ -587,7 +592,12 @@ pub fn stream_results_to_timestamps(results: &[StreamVadFrameResult]) -> Vec<(f3
     starts_ends_frame
         .into_iter()
         .map(|(s, e)| (s as f32 / fps, e as f32 / fps))
-        .map(|(s, e)| (((s * 1000.0).round() / 1000.0), ((e * 1000.0).round() / 1000.0)))
+        .map(|(s, e)| {
+            (
+                ((s * 1000.0).round() / 1000.0),
+                ((e * 1000.0).round() / 1000.0),
+            )
+        })
         .collect()
 }
 
