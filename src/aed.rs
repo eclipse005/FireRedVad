@@ -140,8 +140,7 @@ impl Aed {
         } else {
             samples_16k_mono.len() as f32 / 16_000.0
         };
-        let mut feat = self.fbank.extract(samples_16k_mono)?;
-        self.cmvn.apply(&mut feat)?;
+        let feat = self.fbank.extract_with_cmvn(samples_16k_mono, &self.cmvn)?;
         let probs = self.forward_chunked(&feat, self.chunk_max_frame)?;
         Ok(self.postprocess(&probs, dur, String::new()))
     }
@@ -150,8 +149,9 @@ impl Aed {
     /// `[T, odim]`. Debug-friendly counterpart to [`detect_pcm`](Self::detect_pcm).
     pub fn detect_probs(&self, path: &Path) -> Result<Array2<f32>> {
         let audio = read_wav_and_resample_to_16k(path)?;
-        let mut feat = self.fbank.extract(&audio.samples_16k_mono)?;
-        self.cmvn.apply(&mut feat)?;
+        let feat = self
+            .fbank
+            .extract_with_cmvn(&audio.samples_16k_mono, &self.cmvn)?;
         self.forward_chunked(&feat, self.chunk_max_frame)
     }
 
@@ -164,8 +164,9 @@ impl Aed {
     /// Dump post-CMVN features. Debug only.
     pub fn dump_features(&self, path: &Path) -> Result<Array2<f32>> {
         let audio = read_wav_and_resample_to_16k(path)?;
-        let mut feat = self.fbank.extract(&audio.samples_16k_mono)?;
-        self.cmvn.apply(&mut feat)?;
+        let feat = self
+            .fbank
+            .extract_with_cmvn(&audio.samples_16k_mono, &self.cmvn)?;
         Ok(feat)
     }
 

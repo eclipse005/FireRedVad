@@ -1,6 +1,10 @@
 use anyhow::{Context, Result, bail};
 use ndarray::Array2;
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
+
+/// Row count at which `apply` switches from a serial loop to a parallel one.
+const PARALLEL_MIN_ROWS: usize = 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CmvnFile {
@@ -27,6 +31,16 @@ impl Cmvn {
         })
     }
 
+    /// Per-dimension CMVN means (length == feature dim).
+    pub fn means(&self) -> &[f32] {
+        &self.means
+    }
+
+    /// Per-dimension inverse standard deviations (length == feature dim).
+    pub fn inv_std(&self) -> &[f32] {
+        &self.inv_std
+    }
+
     pub fn apply(&self, feat: &mut Array2<f32>) -> Result<()> {
         if feat.ncols() != self.means.len() {
             bail!(
@@ -35,8 +49,25 @@ impl Cmvn {
                 self.means.len()
             );
         }
+        let dim = self.means.len();
+        if dim == 0 {
+            return Ok(());
+        }
+        // Long utterances dominate runtime here; rows are independent, so split
+        // the row-major buffer across threads. Views without a contiguous
+        // backing slice keep the serial path.
+        if feat.nrows() >= PARALLEL_MIN_ROWS
+            && let Some(slice) = feat.as_slice_mut()
+        {
+            slice.par_chunks_mut(dim).for_each(|row| {
+                for d in 0..dim {
+                    row[d] = (row[d] - self.means[d]) * self.inv_std[d];
+                }
+            });
+            return Ok(());
+        }
         for mut row in feat.rows_mut() {
-            for d in 0..self.means.len() {
+            for d in 0..dim {
                 row[d] = (row[d] - self.means[d]) * self.inv_std[d];
             }
         }

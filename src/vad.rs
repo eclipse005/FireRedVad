@@ -111,8 +111,7 @@ impl Vad {
             samples_16k_mono.len() as f32 / 16_000.0
         };
 
-        let mut feat = self.fbank.extract(samples_16k_mono)?;
-        self.cmvn.apply(&mut feat)?;
+        let feat = self.fbank.extract_with_cmvn(samples_16k_mono, &self.cmvn)?;
 
         let probs2d = self.forward_chunked(&feat, chunk)?;
         // VAD model has odim=1; we still rely on the first column.
