@@ -19,7 +19,7 @@ use crate::fbank::FbankExtractor;
 use crate::model::DetectModel;
 use crate::postprocess::{VadConfig, VadPostprocessor};
 use anyhow::Result;
-use ndarray::{Array2, s};
+use ndarray::Array2;
 use rayon::prelude::*;
 use serde::Serialize;
 use std::path::Path;
@@ -190,33 +190,42 @@ impl Aed {
     fn postprocess(&self, probs: &Array2<f32>, dur: f32, wav_path: String) -> AedOutput {
         // Per-event raw ratio: fraction of frames with raw_prob >= threshold,
         // matching `sum(int(p>=threshold))/len(event_probs)` in Python.
-        let mut event2timestamps = std::collections::BTreeMap::new();
-        let mut event2ratio = std::collections::BTreeMap::new();
         let postprocessors = [
             ("speech", &self.speech_pp),
             ("singing", &self.singing_pp),
             ("music", &self.music_pp),
         ];
-        for (event, pp) in postprocessors {
-            let idx: usize = IDX2EVENT
-                .iter()
-                .find(|(_, e)| *e == event)
-                .unwrap()
-                .0
-                .parse()
-                .expect("IDX2EVENT indices parse");
-            let event_probs: Vec<f32> = probs.column(idx).iter().copied().collect();
-            let ratio = if event_probs.is_empty() {
-                0.0
-            } else {
-                let above = event_probs
+        // The three events are independent: `probs` is only read and each
+        // postprocessor owns its own state, so they run concurrently. Results
+        // are re-inserted in list order, so the BTreeMaps stay deterministic.
+        let per_event: Vec<(&str, Vec<(f32, f32)>, f32)> = postprocessors
+            .par_iter()
+            .map(|&(event, pp)| {
+                let idx: usize = IDX2EVENT
                     .iter()
-                    .filter(|&&p| p >= pp.cfg.speech_threshold)
-                    .count();
-                (above as f32 / event_probs.len() as f32 * 1000.0).round() / 1000.0
-            };
-            let decisions = pp.process(&event_probs);
-            let segments = pp.decision_to_segment(&decisions, Some(dur));
+                    .find(|(_, e)| *e == event)
+                    .expect("event is listed in IDX2EVENT")
+                    .0
+                    .parse()
+                    .expect("IDX2EVENT indices parse");
+                let event_probs: Vec<f32> = probs.column(idx).iter().copied().collect();
+                let ratio = if event_probs.is_empty() {
+                    0.0
+                } else {
+                    let above = event_probs
+                        .iter()
+                        .filter(|&&p| p >= pp.cfg.speech_threshold)
+                        .count();
+                    (above as f32 / event_probs.len() as f32 * 1000.0).round() / 1000.0
+                };
+                let decisions = pp.process(&event_probs);
+                let segments = pp.decision_to_segment(&decisions, Some(dur));
+                (event, segments, ratio)
+            })
+            .collect();
+        let mut event2timestamps = std::collections::BTreeMap::new();
+        let mut event2ratio = std::collections::BTreeMap::new();
+        for (event, segments, ratio) in per_event {
             event2timestamps.insert(event.to_string(), segments);
             event2ratio.insert(event.to_string(), ratio);
         }
@@ -228,27 +237,51 @@ impl Aed {
         }
     }
 
+    /// Forward features in non-overlapping chunks, preserving the exact
+    /// `chunk_max_frame` boundaries. Which level gets the cores depends on how
+    /// many chunks there are: with plenty of chunks they run in parallel and
+    /// each chunk stays single-threaded (no nested Rayon); with only a couple
+    /// of chunks they run back to back and each chunk spreads its own tiles
+    /// across all cores.
     fn forward_chunked(&self, feat: &Array2<f32>, chunk_max_frame: usize) -> Result<Array2<f32>> {
         let chunk = chunk_max_frame.max(1);
-        if feat.nrows() <= chunk {
-            return Ok(self.model.forward(feat));
-        }
         let total = feat.nrows();
-        let start_offsets: Vec<usize> = (0..total).step_by(chunk).collect();
-        let per_chunk: Vec<Array2<f32>> = start_offsets
-            .into_par_iter()
-            .map(|start| -> Array2<f32> {
-                let end = (start + chunk).min(total);
-                let c = feat.slice(s![start..end, ..]).to_owned();
-                self.model.forward(&c)
-            })
-            .collect();
-        let total_t: usize = per_chunk.iter().map(|c| c.nrows()).sum();
-        let odim = per_chunk.first().map(|c| c.ncols()).unwrap_or(3);
-        let mut owned: Vec<f32> = Vec::with_capacity(total_t * odim);
-        for c in per_chunk {
-            owned.extend(c.iter().copied());
+        let idim = self.model.meta.idim;
+        let odim = self.model.meta.odim;
+        if total == 0 {
+            return Ok(Array2::zeros((0, odim)));
         }
-        Ok(Array2::from_shape_vec((total_t, odim), owned).expect("shape mismatch"))
+        let feat_std = feat.as_standard_layout();
+        let feat_slice = feat_std.as_slice().expect("contiguous");
+
+        let num_chunks = total.div_ceil(chunk);
+        if num_chunks <= 1 {
+            return Ok(self
+                .model
+                .forward_slice_with_parallelism(feat_slice, total, true));
+        }
+
+        let mut out = vec![0.0f32; total * odim];
+        let fill = |start: usize, dst: &mut [f32], inner_parallel: bool| {
+            let end = (start + chunk).min(total);
+            let n = end - start;
+            let probs = self.model.forward_slice_with_parallelism(
+                &feat_slice[start * idim..end * idim],
+                n,
+                inner_parallel,
+            );
+            dst[..n * odim].copy_from_slice(probs.as_slice().expect("freshly allocated"));
+        };
+
+        if num_chunks < (rayon::current_num_threads() / 2).max(2) {
+            for (ci, dst) in out.chunks_mut(chunk * odim).enumerate() {
+                fill(ci * chunk, dst, true);
+            }
+        } else {
+            out.par_chunks_mut(chunk * odim)
+                .enumerate()
+                .for_each(|(ci, dst)| fill(ci * chunk, dst, false));
+        }
+        Ok(Array2::from_shape_vec((total, odim), out).expect("chunked output shape"))
     }
 }

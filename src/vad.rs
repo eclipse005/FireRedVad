@@ -11,7 +11,7 @@ use crate::fbank::FbankExtractor;
 use crate::model::DetectModel;
 use crate::postprocess::{VadConfig, VadOutput, decision_to_segment, process_probs};
 use anyhow::Result;
-use ndarray::{Array2, s};
+use ndarray::Array2;
 use rayon::prelude::*;
 use std::path::Path;
 
@@ -128,33 +128,57 @@ impl Vad {
         })
     }
 
-    /// Forward features in non-overlapping parallel chunks.
+    /// Forward features in non-overlapping chunks.
     ///
     /// Chunks are independent (each runs a full forward pass over its own
-    /// rows), so they are safe to run in parallel. Each chunk produces its own
-    /// owned probability matrix [chunk_T, odim]; we collect them in order and
-    /// concatenate vertically, so the final result is identical to a single
-    /// serial forward pass.
+    /// rows), so the result is identical to a single serial forward pass. Which
+    /// level gets the cores depends on how many chunks there are: with plenty
+    /// of chunks they run in parallel and each chunk stays single-threaded
+    /// (no nested Rayon); with only a couple of chunks (short audio, or a very
+    /// long file that only splits a few ways) they run back to back and each
+    /// chunk spreads its own tiles across all cores.
     fn forward_chunked(&self, feat: &Array2<f32>, chunk_max_frame: usize) -> Result<Array2<f32>> {
-        if feat.nrows() <= chunk_max_frame {
-            return Ok(self.model.forward(feat));
-        }
+        let chunk = chunk_max_frame.max(1);
         let total = feat.nrows();
-        let start_offsets: Vec<usize> = (0..total).step_by(chunk_max_frame).collect();
-        let per_chunk: Vec<Array2<f32>> = start_offsets
-            .into_par_iter()
-            .map(|start| -> Array2<f32> {
-                let end = (start + chunk_max_frame).min(total);
-                let chunk = feat.slice(s![start..end, ..]).to_owned();
-                self.model.forward(&chunk)
-            })
-            .collect();
-        let total_t: usize = per_chunk.iter().map(|c| c.nrows()).sum();
-        let odim = per_chunk.first().map(|c| c.ncols()).unwrap_or(1);
-        let mut owned: Vec<f32> = Vec::with_capacity(total_t * odim);
-        for c in per_chunk {
-            owned.extend(c.iter().copied());
+        let idim = self.model.meta.idim;
+        let odim = self.model.meta.odim;
+        if total == 0 {
+            return Ok(Array2::zeros((0, odim)));
         }
-        Ok(Array2::from_shape_vec((total_t, odim), owned).expect("concatenated shape must match"))
+        // Zero copy when the extractor already handed us a standard-layout
+        // matrix, which it does in practice.
+        let feat_std = feat.as_standard_layout();
+        let feat_slice = feat_std.as_slice().expect("contiguous");
+
+        let num_chunks = total.div_ceil(chunk);
+        if num_chunks <= 1 {
+            return Ok(self
+                .model
+                .forward_slice_with_parallelism(feat_slice, total, true));
+        }
+
+        let mut out = vec![0.0f32; total * odim];
+        let fill = |start: usize, dst: &mut [f32], inner_parallel: bool| {
+            let end = (start + chunk).min(total);
+            let n = end - start;
+            let probs = self.model.forward_slice_with_parallelism(
+                &feat_slice[start * idim..end * idim],
+                n,
+                inner_parallel,
+            );
+            dst[..n * odim].copy_from_slice(probs.as_slice().expect("freshly allocated"));
+        };
+
+        if num_chunks < (rayon::current_num_threads() / 2).max(2) {
+            // Too few chunks to keep the cores busy from the outside.
+            for (ci, dst) in out.chunks_mut(chunk * odim).enumerate() {
+                fill(ci * chunk, dst, true);
+            }
+        } else {
+            out.par_chunks_mut(chunk * odim)
+                .enumerate()
+                .for_each(|(ci, dst)| fill(ci * chunk, dst, false));
+        }
+        Ok(Array2::from_shape_vec((total, odim), out).expect("chunked output shape"))
     }
 }
