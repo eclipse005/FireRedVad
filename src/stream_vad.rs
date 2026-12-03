@@ -14,6 +14,7 @@
 
 use crate::audio::read_wav_and_resample_to_16k;
 use crate::cmvn::Cmvn;
+use crate::device::Device;
 use crate::fbank::{FRAME_LENGTH_SAMPLES, FbankExtractor};
 use crate::model::{DetectModel, StreamingState};
 use crate::postprocess::{StreamVadConfig, StreamVadFrameResult, StreamVadPostprocessor};
@@ -51,6 +52,13 @@ pub struct StreamVad {
     postprocessor: StreamVadPostprocessor,
     /// Caller-owned FSMN lookback rings + scratch: no per-frame allocation.
     state: StreamingState,
+    /// GPU copy of the weights when the `gpu` feature is on and the device
+    /// policy asked for one; `None` keeps the pure CPU path.
+    #[cfg(feature = "gpu")]
+    gpu: Option<crate::gpu::GpuModel>,
+    /// Device policy, consulted to apply the `Auto` frame threshold.
+    #[cfg(feature = "gpu")]
+    device: Device,
 }
 
 impl StreamVad {
@@ -65,17 +73,37 @@ impl StreamVad {
     }
 
     pub fn with_config(cfg: StreamVadConfig) -> Result<Self> {
+        Self::with_config_and_device(cfg, Device::Cpu)
+    }
+
+    /// [`Self::with_config`] with an explicit compute device.
+    ///
+    /// The GPU only serves whole-file inference ([`Self::detect_full`]);
+    /// per-frame `detect_frame` always runs on the CPU because a single
+    /// 1-frame dispatch would be far slower than the CPU kernel.
+    ///
+    /// `Device::Gpu` fails in builds without the `gpu` feature (and when no
+    /// GPU device can be created); `Device::Auto` silently stays on the CPU
+    /// when no hardware GPU is available or the input is too short.
+    pub fn with_config_and_device(cfg: StreamVadConfig, device: Device) -> Result<Self> {
+        device.check_compiled()?;
         let model = DetectModel::from_embedded(EMBED_SV_META, EMBED_SV_WEIGHTS_NPZ)?;
         let state = model.new_streaming_state();
         let cmvn = Cmvn::from_json_str(EMBED_SV_CMVN_JSON)?;
         let fbank = FbankExtractor::new(model.meta.idim);
         let pp = StreamVadPostprocessor::new(cfg.clone());
+        #[cfg(feature = "gpu")]
+        let gpu = crate::device::gpu_for_device(device, &model)?;
         Ok(Self {
             model,
             cmvn,
             fbank,
             postprocessor: pp,
             state,
+            #[cfg(feature = "gpu")]
+            gpu,
+            #[cfg(feature = "gpu")]
+            device,
         })
     }
 
@@ -145,11 +173,22 @@ impl StreamVad {
         let probs = if total == 0 {
             Array2::zeros((0, self.model.meta.odim))
         } else {
-            self.model.forward_causal_chunked(
-                feat.as_slice().expect("fbank output is standard layout"),
-                total,
-                CAUSAL_CHUNK_FRAMES,
-            )
+            let slice = feat.as_slice().expect("fbank output is standard layout");
+            #[cfg(feature = "gpu")]
+            if self.device.wants_gpu(total) {
+                if let Some(gpu) = self.gpu.as_ref() {
+                    gpu.forward_causal_chunked(slice, total, CAUSAL_CHUNK_FRAMES)?
+                } else {
+                    self.model
+                        .forward_causal_chunked(slice, total, CAUSAL_CHUNK_FRAMES)
+                }
+            } else {
+                self.model
+                    .forward_causal_chunked(slice, total, CAUSAL_CHUNK_FRAMES)
+            }
+            #[cfg(not(feature = "gpu"))]
+            self.model
+                .forward_causal_chunked(slice, total, CAUSAL_CHUNK_FRAMES)
         };
         let mut results = Vec::with_capacity(total);
         for t in 0..total {

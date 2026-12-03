@@ -7,6 +7,7 @@
 
 use crate::audio::read_wav_and_resample_to_16k;
 use crate::cmvn::Cmvn;
+use crate::device::Device;
 use crate::fbank::FbankExtractor;
 use crate::model::DetectModel;
 use crate::postprocess::{VadConfig, VadOutput, decision_to_segment, process_probs};
@@ -37,13 +38,21 @@ pub struct Vad {
     model: DetectModel,
     cmvn: Cmvn,
     fbank: FbankExtractor,
+    /// GPU copy of the weights when the `gpu` feature is on and the device
+    /// policy asked for one; `None` keeps the pure CPU path.
+    #[cfg(feature = "gpu")]
+    gpu: Option<crate::gpu::GpuModel>,
+    /// Device policy, consulted to apply the `Auto` frame threshold.
+    #[cfg(feature = "gpu")]
+    device: Device,
 }
 
 impl Vad {
     /// Create a detector loaded with the built-in pretrained weights.
     ///
     /// All model assets (weights, CMVN, metadata) are compiled into the
-    /// binary, so this needs no external files.
+    /// binary, so this needs no external files. Runs on the CPU; use
+    /// [`Self::with_device`] to opt into the GPU backend.
     pub fn new() -> Result<Self> {
         Self::from_pretrained()
     }
@@ -53,11 +62,31 @@ impl Vad {
     /// Python implementation — `model_dir` is accepted-but-ignored here
     /// because weights are compiled into the binary.
     pub fn from_pretrained() -> Result<Self> {
+        Self::with_device(Device::Cpu)
+    }
+
+    /// Same as [`Self::from_pretrained`] but with an explicit compute device.
+    ///
+    /// `Device::Gpu` fails in builds without the `gpu` feature (and when no
+    /// GPU device can be created); `Device::Auto` silently stays on the CPU
+    /// when no hardware GPU is available or the input is too short.
+    pub fn with_device(device: Device) -> Result<Self> {
+        device.check_compiled()?;
         let model = DetectModel::from_embedded(EMBED_MODEL_META, EMBED_WEIGHTS_NPZ)?;
         let cmvn = Cmvn::from_json_str(EMBED_CMVN_JSON)?;
         // The fbank output dimension must match the model's input dimension.
         let fbank = FbankExtractor::new(model.meta.idim);
-        Ok(Self { model, cmvn, fbank })
+        #[cfg(feature = "gpu")]
+        let gpu = crate::device::gpu_for_device(device, &model)?;
+        Ok(Self {
+            model,
+            cmvn,
+            fbank,
+            #[cfg(feature = "gpu")]
+            gpu,
+            #[cfg(feature = "gpu")]
+            device,
+        })
     }
 
     /// Run VAD on a WAV file.
@@ -144,6 +173,14 @@ impl Vad {
         let odim = self.model.meta.odim;
         if total == 0 {
             return Ok(Array2::zeros((0, odim)));
+        }
+        // Long inputs (including every multi-chunk file) may use the GPU;
+        // short ones stay on the CPU to avoid dispatch latency.
+        #[cfg(feature = "gpu")]
+        if self.device.wants_gpu(total) {
+            if let Some(gpu) = self.gpu.as_ref() {
+                return gpu.forward_chunked(feat, chunk);
+            }
         }
         // Zero copy when the extractor already handed us a standard-layout
         // matrix, which it does in practice.

@@ -32,7 +32,15 @@ codegen-units = 1
 panic = "abort"
 strip = true
 
+[features]
+default = []
+# Opt-in wgpu backend. Off by default so the shipped binary and CI stay pure
+# CPU and dependency-free; enable with `--features gpu`.
+gpu = ["dep:wgpu", "dep:pollster"]
+
 [dependencies]
+wgpu = { version = "30", optional = true }
+pollster = { version = "0.4", optional = true }
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 hound = "3"

@@ -5,6 +5,7 @@
 //! `FireRedAed.detect`, and `FireRedStreamVad.detect_full` respectively.
 
 use crate::aed::{Aed, AedConfig, AedOutput};
+use crate::device::Device;
 use crate::postprocess::{FUNASR_OFFLINE_SCHEDULE, StreamVadConfig, VadConfig, VadOutput};
 use crate::stream_vad::{StreamVad, StreamVadOutput};
 use crate::vad::Vad;
@@ -48,6 +49,9 @@ enum Cmd {
         /// FunASR offline dynamic silence schedule.
         #[arg(long, default_value_t = false)]
         dynamic_vad: bool,
+        /// Compute device: auto, cpu, or gpu (gpu needs --features gpu).
+        #[arg(long, value_enum, default_value_t = Device::Cpu)]
+        device: Device,
     },
     /// Audio Event Detection (speech / singing / music).
     Aed {
@@ -73,6 +77,9 @@ enum Cmd {
         extend_speech_frame: usize,
         #[arg(long, default_value_t = 30_000)]
         chunk_max_frame: usize,
+        /// Compute device: auto, cpu, or gpu (gpu needs --features gpu).
+        #[arg(long, value_enum, default_value_t = Device::Cpu)]
+        device: Device,
     },
     /// Streaming VAD.
     StreamVad {
@@ -102,6 +109,10 @@ enum Cmd {
         /// ends mid-frame. Default: drop the trailing partial frame.
         #[arg(long, default_value_t = false)]
         pad_trailing: bool,
+        /// Compute device for file input: auto, cpu, or gpu. `--stdin` always
+        /// streams frame by frame on the CPU.
+        #[arg(long, value_enum, default_value_t = Device::Cpu)]
+        device: Device,
     },
 }
 
@@ -119,6 +130,7 @@ pub fn run() -> Result<()> {
             extend_speech_frame,
             chunk_max_frame,
             dynamic_vad,
+            device,
         } => run_vad(
             wav,
             speech_threshold,
@@ -130,6 +142,7 @@ pub fn run() -> Result<()> {
             extend_speech_frame,
             chunk_max_frame,
             dynamic_vad,
+            device,
         ),
         Cmd::Aed {
             wav,
@@ -143,6 +156,7 @@ pub fn run() -> Result<()> {
             merge_silence_frame,
             extend_speech_frame,
             chunk_max_frame,
+            device,
         } => run_aed(
             wav,
             smooth_window_size,
@@ -155,6 +169,7 @@ pub fn run() -> Result<()> {
             merge_silence_frame,
             extend_speech_frame,
             chunk_max_frame,
+            device,
         ),
         Cmd::StreamVad {
             wav,
@@ -166,6 +181,7 @@ pub fn run() -> Result<()> {
             min_silence_frame,
             stdin_mode,
             pad_trailing,
+            device,
         } => {
             let cfg = crate::postprocess::StreamVadConfig {
                 smooth_window_size,
@@ -176,10 +192,16 @@ pub fn run() -> Result<()> {
                 min_silence_frame,
             };
             if stdin_mode {
+                if device != Device::Cpu {
+                    eprintln!(
+                        "note: --device {device:?} ignored for --stdin; \
+                         per-frame streaming runs on the CPU"
+                    );
+                }
                 run_stream_vad_stdin(cfg, pad_trailing)
             } else {
                 let wav = wav.expect("wav path required when --stdin not set");
-                run_stream_vad_wav(wav, cfg)
+                run_stream_vad_wav(wav, cfg, device)
             }
         }
     }
@@ -196,6 +218,7 @@ fn run_vad(
     extend_speech_frame: usize,
     chunk_max_frame: usize,
     dynamic_vad: bool,
+    device: Device,
 ) -> Result<()> {
     let cfg = VadConfig {
         smooth_window_size: smooth_window_size.max(1),
@@ -211,7 +234,7 @@ fn run_vad(
             Vec::new()
         },
     };
-    let vad = Vad::new()?;
+    let vad = Vad::with_device(device)?;
     let VadOutput {
         dur,
         timestamps,
@@ -241,6 +264,7 @@ fn run_aed(
     merge_silence_frame: usize,
     extend_speech_frame: usize,
     chunk_max_frame: usize,
+    device: Device,
 ) -> Result<()> {
     let cfg = AedConfig {
         smooth_window_size,
@@ -254,7 +278,7 @@ fn run_aed(
         extend_speech_frame,
         chunk_max_frame,
     };
-    let aed = Aed::with_config(cfg)?;
+    let aed = Aed::with_config_and_device(cfg, device)?;
     let AedOutput {
         dur,
         event2timestamps,
@@ -270,8 +294,8 @@ fn run_aed(
     Ok(())
 }
 
-fn run_stream_vad_wav(wav: PathBuf, cfg: StreamVadConfig) -> Result<()> {
-    let mut sv = StreamVad::with_config(cfg)?;
+fn run_stream_vad_wav(wav: PathBuf, cfg: StreamVadConfig, device: Device) -> Result<()> {
+    let mut sv = StreamVad::with_config_and_device(cfg, device)?;
     let (
         _frames,
         StreamVadOutput {

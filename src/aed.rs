@@ -15,6 +15,7 @@
 
 use crate::audio::read_wav_and_resample_to_16k;
 use crate::cmvn::Cmvn;
+use crate::device::Device;
 use crate::fbank::FbankExtractor;
 use crate::model::DetectModel;
 use crate::postprocess::{VadConfig, VadPostprocessor};
@@ -85,6 +86,13 @@ pub struct Aed {
     singing_pp: VadPostprocessor,
     music_pp: VadPostprocessor,
     chunk_max_frame: usize,
+    /// GPU copy of the weights when the `gpu` feature is on and the device
+    /// policy asked for one; `None` keeps the pure CPU path.
+    #[cfg(feature = "gpu")]
+    gpu: Option<crate::gpu::GpuModel>,
+    /// Device policy, consulted to apply the `Auto` frame threshold.
+    #[cfg(feature = "gpu")]
+    device: Device,
 }
 
 impl Aed {
@@ -99,6 +107,16 @@ impl Aed {
     }
 
     pub fn with_config(cfg: AedConfig) -> Result<Self> {
+        Self::with_config_and_device(cfg, Device::Cpu)
+    }
+
+    /// [`Self::with_config`] with an explicit compute device.
+    ///
+    /// `Device::Gpu` fails in builds without the `gpu` feature (and when no
+    /// GPU device can be created); `Device::Auto` silently stays on the CPU
+    /// when no hardware GPU is available or the input is too short.
+    pub fn with_config_and_device(cfg: AedConfig, device: Device) -> Result<Self> {
+        device.check_compiled()?;
         let model = DetectModel::from_embedded(EMBED_AED_META, EMBED_AED_WEIGHTS_NPZ)?;
         let cmvn = Cmvn::from_json_str(EMBED_AED_CMVN_JSON)?;
         let fbank = FbankExtractor::new(model.meta.idim);
@@ -115,6 +133,8 @@ impl Aed {
             };
             VadPostprocessor::new(pp_cfg)
         };
+        #[cfg(feature = "gpu")]
+        let gpu = crate::device::gpu_for_device(device, &model)?;
         Ok(Self {
             model,
             cmvn,
@@ -123,6 +143,10 @@ impl Aed {
             singing_pp: mk_pp(cfg.singing_threshold),
             music_pp: mk_pp(cfg.music_threshold),
             chunk_max_frame: cfg.chunk_max_frame,
+            #[cfg(feature = "gpu")]
+            gpu,
+            #[cfg(feature = "gpu")]
+            device,
         })
     }
 
@@ -250,6 +274,14 @@ impl Aed {
         let odim = self.model.meta.odim;
         if total == 0 {
             return Ok(Array2::zeros((0, odim)));
+        }
+        // Long inputs (including every multi-chunk file) may use the GPU;
+        // short ones stay on the CPU to avoid dispatch latency.
+        #[cfg(feature = "gpu")]
+        if self.device.wants_gpu(total) {
+            if let Some(gpu) = self.gpu.as_ref() {
+                return gpu.forward_chunked(feat, chunk);
+            }
         }
         let feat_std = feat.as_standard_layout();
         let feat_slice = feat_std.as_slice().expect("contiguous");

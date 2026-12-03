@@ -1455,6 +1455,99 @@ impl DetectModel {
         }
         Array2::from_shape_vec((t_max, odim), out).expect("chunked output shape")
     }
+
+    /// Read-only view of the loaded weights for the GPU backend, so
+    /// `GpuModel` uploads exactly the tensors the CPU path uses instead of
+    /// re-parsing the NPZ.
+    #[cfg(feature = "gpu")]
+    pub(crate) fn gpu_weights(&self) -> GpuWeightsView<'_> {
+        GpuWeightsView {
+            meta: &self.meta,
+            p: self.meta.p,
+            fc1: gpu_linear(&self.fc1),
+            fc2: gpu_linear(&self.fc2),
+            fsmn1: gpu_fsmn(&self.fsmn1),
+            blocks: self
+                .blocks
+                .iter()
+                .map(|b| GpuBlockView {
+                    fc1: gpu_linear(&b.fc1),
+                    fc2: gpu_linear(&b.fc2),
+                    fsmn: gpu_fsmn(&b.fsmn),
+                })
+                .collect(),
+            dnn: self.dnn_layers.iter().map(gpu_linear).collect(),
+            out: gpu_linear(&self.out),
+        }
+    }
+}
+
+/// Borrowed `[k, n]` weight + optional bias of one `Linear` layer.
+#[cfg(feature = "gpu")]
+pub(crate) struct GpuLinearView<'a> {
+    pub(crate) weight: &'a [f32],
+    pub(crate) k: usize,
+    pub(crate) n: usize,
+    pub(crate) bias: Option<&'a [f32]>,
+}
+
+/// Borrowed tap-major depthwise filters of one `FsmnLayer`.
+#[cfg(feature = "gpu")]
+pub(crate) struct GpuFsmnView<'a> {
+    /// `[n1, p]`, `lookback_kp[k * p + c]`.
+    pub(crate) lookback_kp: &'a [f32],
+    /// `[n2, p]`, empty when `n2 == 0` (Stream-VAD ships without lookahead).
+    pub(crate) lookahead_kp: &'a [f32],
+    pub(crate) n1: usize,
+    pub(crate) s1: usize,
+    pub(crate) n2: usize,
+    pub(crate) s2: usize,
+}
+
+#[cfg(feature = "gpu")]
+pub(crate) struct GpuBlockView<'a> {
+    pub(crate) fc1: GpuLinearView<'a>,
+    pub(crate) fc2: GpuLinearView<'a>,
+    pub(crate) fsmn: GpuFsmnView<'a>,
+}
+
+/// Everything `gpu::GpuModel` needs, borrowed from the loaded model.
+#[cfg(feature = "gpu")]
+pub(crate) struct GpuWeightsView<'a> {
+    pub(crate) meta: &'a ModelMeta,
+    pub(crate) p: usize,
+    pub(crate) fc1: GpuLinearView<'a>,
+    pub(crate) fc2: GpuLinearView<'a>,
+    pub(crate) fsmn1: GpuFsmnView<'a>,
+    pub(crate) blocks: Vec<GpuBlockView<'a>>,
+    pub(crate) dnn: Vec<GpuLinearView<'a>>,
+    pub(crate) out: GpuLinearView<'a>,
+}
+
+#[cfg(feature = "gpu")]
+fn gpu_linear(l: &Linear) -> GpuLinearView<'_> {
+    let weight = l
+        .weight_t
+        .as_slice()
+        .expect("weight_t is stored standard-layout at load time");
+    GpuLinearView {
+        weight,
+        k: l.weight_t.nrows(),
+        n: l.weight_t.ncols(),
+        bias: l.bias.as_ref().map(|b| b.as_slice().expect("bias is contiguous")),
+    }
+}
+
+#[cfg(feature = "gpu")]
+fn gpu_fsmn(f: &FsmnLayer) -> GpuFsmnView<'_> {
+    GpuFsmnView {
+        lookback_kp: &f.lookback_kp,
+        lookahead_kp: &f.lookahead_kp,
+        n1: f.n1,
+        s1: f.s1,
+        n2: f.n2,
+        s2: f.s2,
+    }
 }
 
 fn read_arr1<R: Read + Seek>(npz: &mut NpzReader<R>, key: &str) -> Result<Array1<f32>> {
