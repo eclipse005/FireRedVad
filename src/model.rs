@@ -122,20 +122,110 @@ impl Linear {
     }
 
     /// `Array2` wrapper around [`Self::apply_into`], kept for the streaming
-    /// path which works on owned matrices.
+    /// path which works on owned matrices. One-frame streaming calls stay on
+    /// the serial micro-kernel: dispatching a `1 x k` gemm to the Rayon pool
+    /// costs more than the gemm itself.
     fn apply(&self, x: &Array2<f32>) -> Array2<f32> {
         let (n, k) = (x.nrows(), x.ncols());
         let out_dim = self.out_dim();
+        let parallel = n >= 256;
         let mut y = vec![0.0f32; n * out_dim];
         match x.as_slice() {
-            Some(xs) => self.apply_into(xs, n, k, &mut y, false, true),
+            Some(xs) => self.apply_into(xs, n, k, &mut y, false, parallel),
             None => {
                 let std_x = x.as_standard_layout().into_owned();
                 let xs = std_x.as_slice().expect("standard layout is contiguous");
-                self.apply_into(xs, n, k, &mut y, false, true);
+                self.apply_into(xs, n, k, &mut y, false, parallel);
             }
         }
         Array2::from_shape_vec((n, out_dim), y).expect("linear output shape")
+    }
+}
+
+/// Cached AVX2+FMA probe: 0 = not yet probed, 1 = available, 2 = unavailable.
+/// `is_x86_feature_detected!` already caches internally; this keeps the
+/// per-call cost to one relaxed load on top of that.
+#[cfg(target_arch = "x86_64")]
+static AVX2_FMA_STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// True when the running CPU has the AVX2 + FMA feature set the wide FSMN
+/// kernel needs. Probed once, never pins an ISA for the whole binary.
+#[cfg(target_arch = "x86_64")]
+fn has_avx2_fma() -> bool {
+    use std::sync::atomic::Ordering;
+    match AVX2_FMA_STATE.load(Ordering::Relaxed) {
+        1 => true,
+        2 => false,
+        _ => {
+            let ok = std::arch::is_x86_feature_detected!("avx2")
+                && std::arch::is_x86_feature_detected!("fma");
+            AVX2_FMA_STATE.store(if ok { 1 } else { 2 }, Ordering::Relaxed);
+            ok
+        }
+    }
+}
+
+/// Fixed-size lookback ring buffer for one FSMN layer's streaming state.
+///
+/// Holds the last `padding` input frames (`padding == (n1-1)*s1`), newest just
+/// before `head`. A push is one `p`-wide copy and two index updates — no memory
+/// shifts — and the whole ring is `padding * p * 4` bytes (9.7 KB for the
+/// model's 19 x 128 geometry, so all layers together stay in L2).
+#[derive(Debug, Clone)]
+struct LayerRing {
+    hist: Vec<f32>,
+    p: usize,
+    padding: usize,
+    /// Frames currently held, `0..=padding`.
+    len: usize,
+    /// Next slot to write, always `< padding` (0 when `padding == 0`).
+    head: usize,
+}
+
+impl LayerRing {
+    fn new(p: usize, padding: usize) -> Self {
+        Self {
+            hist: vec![0.0; p * padding],
+            p,
+            padding,
+            len: 0,
+            head: 0,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.hist.fill(0.0);
+        self.len = 0;
+        self.head = 0;
+    }
+
+    /// Slot of the frame `back` frames before the current (not yet pushed)
+    /// one, or `None` when the stream has not produced that frame yet.
+    #[inline]
+    fn slot(&self, back: usize) -> Option<usize> {
+        if back == 0 || back > self.len {
+            return None;
+        }
+        let mut s = self.head + self.padding - back;
+        if s >= self.padding {
+            s -= self.padding;
+        }
+        Some(s)
+    }
+
+    fn push(&mut self, frame: &[f32]) {
+        if self.padding == 0 {
+            return;
+        }
+        let base = self.head * self.p;
+        self.hist[base..base + self.p].copy_from_slice(frame);
+        self.head += 1;
+        if self.head == self.padding {
+            self.head = 0;
+        }
+        if self.len < self.padding {
+            self.len += 1;
+        }
     }
 }
 
@@ -272,15 +362,30 @@ impl FsmnLayer {
     ) {
         let frames = out.len() / p;
         if p == 128 {
+            // This chunk's interior rows are one contiguous run, so they can
+            // go through the wide kernel in bulk; only the (at most
+            // `lookback_padding + lookahead_padding`) edge rows take the
+            // per-tap bounds-checked path.
             let mut lb = [0.0f32; 128];
             let mut la = [0.0f32; 128];
-            for (i, row) in out.as_chunks_mut::<128>().0.iter_mut().enumerate() {
-                let t = base_t + i;
-                if t >= interior_start && t < interior_end {
-                    self.interior_row_128(x, t, row, add_to_dst);
-                } else {
-                    self.boundary_row(x, t_max, 128, t, row, add_to_dst, &mut lb, &mut la);
-                }
+            let first = interior_start.max(base_t).min(base_t + frames) - base_t;
+            let last = interior_end.max(base_t).min(base_t + frames) - base_t;
+            for i in 0..first {
+                let row = &mut out[i * 128..(i + 1) * 128];
+                self.boundary_row(x, t_max, 128, base_t + i, row, add_to_dst, &mut lb, &mut la);
+            }
+            if last > first {
+                self.interior_rows_128(
+                    x,
+                    base_t + first,
+                    last - first,
+                    &mut out[first * 128..last * 128],
+                    add_to_dst,
+                );
+            }
+            for i in last..frames {
+                let row = &mut out[i * 128..(i + 1) * 128];
+                self.boundary_row(x, t_max, 128, base_t + i, row, add_to_dst, &mut lb, &mut la);
             }
         } else {
             let mut lb = vec![0.0f32; p];
@@ -295,6 +400,165 @@ impl FsmnLayer {
             }
         }
         debug_assert_eq!(frames, out.len() / p);
+    }
+
+    /// Interior rows `t0 .. t0 + n_frames` for `p == 128`, dispatched at
+    /// runtime: AVX2 (with the same `w * src` then `+` association as the
+    /// portable path, so the two agree bit for bit) when the CPU has AVX2, the
+    /// portable row loop everywhere else.
+    fn interior_rows_128(
+        &self,
+        x: &[f32],
+        t0: usize,
+        n_frames: usize,
+        dst: &mut [f32],
+        add_to_dst: bool,
+    ) {
+        debug_assert!(n_frames > 0);
+        debug_assert_eq!(dst.len(), n_frames * 128);
+        #[cfg(target_arch = "x86_64")]
+        if has_avx2_fma() {
+            // SAFETY: `has_avx2_fma` gated this on runtime CPU detection.
+            unsafe { self.interior_rows_128_avx2(x, t0, n_frames, dst, add_to_dst) };
+            return;
+        }
+        for (i, row) in dst.as_chunks_mut::<128>().0.iter_mut().enumerate() {
+            self.interior_row_128(x, t0 + i, row, add_to_dst);
+        }
+    }
+
+    /// AVX2 version of [`Self::interior_rows_128`]: 256-bit multiply-adds over
+    /// 128-wide rows, four frames at a time so one tap-weight load feeds four
+    /// frames' accumulators (plus a one-frame loop for the remainder).
+    ///
+    /// Deliberately `_mm256_mul_ps` + `_mm256_add_ps` rather than a fused
+    /// `_mm256_fmadd_ps`: FMA rounds the tap product and its accumulation
+    /// once instead of twice, which would change the last bits of every
+    /// probability against the scalar definition this function must match.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2", enable = "fma")]
+    unsafe fn interior_rows_128_avx2(
+        &self,
+        x: &[f32],
+        t0: usize,
+        n_frames: usize,
+        dst: &mut [f32],
+        add_to_dst: bool,
+    ) {
+        use std::arch::x86_64::*;
+
+        let (n1, s1, n2, s2) = (self.n1, self.s1, self.n2, self.s2);
+        let lb_w = self.lookback_kp.as_ptr();
+        let la_w = self.lookahead_kp.as_ptr();
+        let xp = x.as_ptr();
+        let dp = dst.as_mut_ptr();
+
+        // SAFETY: every source row this reads is an interior frame, i.e. all
+        // of its lookback and lookahead taps are in bounds of `x` (this is
+        // `interior_range`), and `dst` is `n_frames * 128` long.
+        unsafe {
+            let mut i = 0usize;
+            while i + 4 <= n_frames {
+                let t = t0 + i;
+                let mut c = 0usize;
+                while c < 128 {
+                    let mut lb0 = _mm256_setzero_ps();
+                    let mut lb1 = _mm256_setzero_ps();
+                    let mut lb2 = _mm256_setzero_ps();
+                    let mut lb3 = _mm256_setzero_ps();
+                    for k in 0..n1 {
+                        let base = (t - (n1 - 1 - k) * s1) * 128 + c;
+                        let w = _mm256_loadu_ps(lb_w.add(k * 128 + c));
+                        lb0 = _mm256_add_ps(lb0, _mm256_mul_ps(w, _mm256_loadu_ps(xp.add(base))));
+                        lb1 = _mm256_add_ps(
+                            lb1,
+                            _mm256_mul_ps(w, _mm256_loadu_ps(xp.add(base + 128))),
+                        );
+                        lb2 = _mm256_add_ps(
+                            lb2,
+                            _mm256_mul_ps(w, _mm256_loadu_ps(xp.add(base + 256))),
+                        );
+                        lb3 = _mm256_add_ps(
+                            lb3,
+                            _mm256_mul_ps(w, _mm256_loadu_ps(xp.add(base + 384))),
+                        );
+                    }
+                    let mut la0 = _mm256_setzero_ps();
+                    let mut la1 = _mm256_setzero_ps();
+                    let mut la2 = _mm256_setzero_ps();
+                    let mut la3 = _mm256_setzero_ps();
+                    for k in 0..n2 {
+                        let base = (t + (k + 1) * s2) * 128 + c;
+                        let w = _mm256_loadu_ps(la_w.add(k * 128 + c));
+                        la0 = _mm256_add_ps(la0, _mm256_mul_ps(w, _mm256_loadu_ps(xp.add(base))));
+                        la1 = _mm256_add_ps(
+                            la1,
+                            _mm256_mul_ps(w, _mm256_loadu_ps(xp.add(base + 128))),
+                        );
+                        la2 = _mm256_add_ps(
+                            la2,
+                            _mm256_mul_ps(w, _mm256_loadu_ps(xp.add(base + 256))),
+                        );
+                        la3 = _mm256_add_ps(
+                            la3,
+                            _mm256_mul_ps(w, _mm256_loadu_ps(xp.add(base + 384))),
+                        );
+                    }
+                    // Same association as the reference: (x + lookback) + lookahead.
+                    let mut v0 = _mm256_add_ps(_mm256_loadu_ps(xp.add(t * 128 + c)), lb0);
+                    let mut v1 = _mm256_add_ps(_mm256_loadu_ps(xp.add((t + 1) * 128 + c)), lb1);
+                    let mut v2 = _mm256_add_ps(_mm256_loadu_ps(xp.add((t + 2) * 128 + c)), lb2);
+                    let mut v3 = _mm256_add_ps(_mm256_loadu_ps(xp.add((t + 3) * 128 + c)), lb3);
+                    v0 = _mm256_add_ps(v0, la0);
+                    v1 = _mm256_add_ps(v1, la1);
+                    v2 = _mm256_add_ps(v2, la2);
+                    v3 = _mm256_add_ps(v3, la3);
+                    let d0 = dp.add(i * 128 + c);
+                    let d1 = dp.add((i + 1) * 128 + c);
+                    let d2 = dp.add((i + 2) * 128 + c);
+                    let d3 = dp.add((i + 3) * 128 + c);
+                    if add_to_dst {
+                        v0 = _mm256_add_ps(_mm256_loadu_ps(d0), v0);
+                        v1 = _mm256_add_ps(_mm256_loadu_ps(d1), v1);
+                        v2 = _mm256_add_ps(_mm256_loadu_ps(d2), v2);
+                        v3 = _mm256_add_ps(_mm256_loadu_ps(d3), v3);
+                    }
+                    _mm256_storeu_ps(d0, v0);
+                    _mm256_storeu_ps(d1, v1);
+                    _mm256_storeu_ps(d2, v2);
+                    _mm256_storeu_ps(d3, v3);
+                    c += 8;
+                }
+                i += 4;
+            }
+            while i < n_frames {
+                let t = t0 + i;
+                let mut c = 0usize;
+                while c < 128 {
+                    let mut lb = _mm256_setzero_ps();
+                    for k in 0..n1 {
+                        let base = (t - (n1 - 1 - k) * s1) * 128 + c;
+                        let w = _mm256_loadu_ps(lb_w.add(k * 128 + c));
+                        lb = _mm256_add_ps(lb, _mm256_mul_ps(w, _mm256_loadu_ps(xp.add(base))));
+                    }
+                    let mut la = _mm256_setzero_ps();
+                    for k in 0..n2 {
+                        let base = (t + (k + 1) * s2) * 128 + c;
+                        let w = _mm256_loadu_ps(la_w.add(k * 128 + c));
+                        la = _mm256_add_ps(la, _mm256_mul_ps(w, _mm256_loadu_ps(xp.add(base))));
+                    }
+                    let mut v = _mm256_add_ps(_mm256_loadu_ps(xp.add(t * 128 + c)), lb);
+                    v = _mm256_add_ps(v, la);
+                    let d = dp.add(i * 128 + c);
+                    if add_to_dst {
+                        v = _mm256_add_ps(_mm256_loadu_ps(d), v);
+                    }
+                    _mm256_storeu_ps(d, v);
+                    c += 8;
+                }
+                i += 1;
+            }
+        }
     }
 
     /// Interior row for the model's actual `p == 128`: tap weights and source
@@ -525,6 +789,77 @@ impl FsmnLayer {
             }
         }
         (out, new_cache)
+    }
+
+    /// One causal streaming step for a single frame:
+    /// `dst = (src + lookback) + lookahead`, reading the lookback taps out of
+    /// `ring`, then pushing `src` into the ring.
+    ///
+    /// The association is the one [`Self::apply_streaming`] and
+    /// [`Self::interior_row_128`] use. A one-frame step has no future frame to
+    /// look at, so the lookahead taps contribute nothing — exactly what the
+    /// reference `apply_streaming` does for a one-frame chunk. `la` is still
+    /// accumulated and added so the arithmetic is the same expression.
+    fn stream_frame(
+        &self,
+        ring: &mut LayerRing,
+        lb: &mut [f32],
+        la: &mut [f32],
+        src: &[f32],
+        dst: &mut [f32],
+        add_to_dst: bool,
+    ) {
+        let p = src.len();
+        lb[..p].fill(0.0);
+        for k in 0..self.n1 {
+            let back = (self.n1 - 1 - k) * self.s1;
+            let w = &self.lookback_kp[k * p..k * p + p];
+            if back == 0 {
+                row_mac(&mut lb[..p], w, src);
+            } else if let Some(slot) = ring.slot(back) {
+                let base = slot * p;
+                row_mac(&mut lb[..p], w, &ring.hist[base..base + p]);
+            }
+        }
+        la[..p].fill(0.0);
+        row_combine(&mut dst[..p], src, &lb[..p], &la[..p], add_to_dst);
+        ring.push(src);
+    }
+}
+
+/// Reusable, allocation-free streaming state for one [`DetectModel`].
+///
+/// Build it once with [`DetectModel::new_streaming_state`]; every buffer is
+/// sized from the model geometry up front, so
+/// [`DetectModel::forward_streaming_frame`] performs no heap allocations once
+/// warm. [`Self::reset`] rewinds the stream without freeing anything.
+#[derive(Debug, Clone)]
+pub struct StreamingState {
+    /// One lookback ring per FSMN layer (layer 0 is the stem's FSMN).
+    rings: Vec<LayerRing>,
+    /// Stem / block hidden activations, `h` wide.
+    h_buf: Vec<f32>,
+    /// Per-frame FSMN input (`p` wide) and the block residual memory.
+    p_buf: Vec<f32>,
+    mem_buf: Vec<f32>,
+    /// Lookback / lookahead accumulators, `p` wide.
+    lb_buf: Vec<f32>,
+    la_buf: Vec<f32>,
+    /// Head ping-pong buffers, widest head activation wide.
+    dnn_a: Vec<f32>,
+    dnn_b: Vec<f32>,
+    /// Final probabilities, `odim` wide.
+    out_buf: Vec<f32>,
+}
+
+impl StreamingState {
+    /// Rewind to the start of a new stream: drops the lookback history but
+    /// keeps every buffer allocated. The scratch rows are fully rewritten by
+    /// the next frame, so only the rings need clearing.
+    pub fn reset(&mut self) {
+        for ring in &mut self.rings {
+            ring.reset();
+        }
     }
 }
 
@@ -897,6 +1232,229 @@ impl DetectModel {
         let probs = logits.mapv(sigmoid);
         (probs, new_caches)
     }
+
+    /// Allocation-free streaming state sized for this model.
+    ///
+    /// Every buffer [`Self::forward_streaming_frame`] touches is allocated
+    /// here, once: one lookback ring per FSMN layer plus the hidden / per-frame
+    /// / head scratch rows.
+    pub fn new_streaming_state(&self) -> StreamingState {
+        let (h, p, odim) = (self.meta.h, self.meta.p, self.meta.odim);
+        let head_dim = self
+            .dnn_layers
+            .iter()
+            .map(|l| l.out_dim())
+            .fold(p.max(odim), usize::max);
+        let mut rings = Vec::with_capacity(1 + self.blocks.len());
+        rings.push(LayerRing::new(p, self.fsmn1.lookback_padding));
+        for block in &self.blocks {
+            rings.push(LayerRing::new(p, block.fsmn.lookback_padding));
+        }
+        StreamingState {
+            rings,
+            h_buf: vec![0.0; h],
+            p_buf: vec![0.0; p],
+            mem_buf: vec![0.0; p],
+            lb_buf: vec![0.0; p],
+            la_buf: vec![0.0; p],
+            dnn_a: vec![0.0; head_dim],
+            dnn_b: vec![0.0; head_dim],
+            out_buf: vec![0.0; odim],
+        }
+    }
+
+    /// One post-CMVN feature frame through the whole network, writing the
+    /// `odim` probabilities into `state.out_buf`. Same layer order, ReLU
+    /// placement and accumulation as [`Self::forward_streaming`], but on
+    /// caller-owned scratch with `parallel = false` throughout (one frame has
+    /// nothing to spread across threads).
+    fn frame_into(&self, feat_row: &[f32], state: &mut StreamingState) {
+        let (idim, h, p, odim) = (self.meta.idim, self.meta.h, self.meta.p, self.meta.odim);
+        assert_eq!(feat_row.len(), idim, "streaming frame is not idim wide");
+        assert_eq!(
+            state.rings.len(),
+            1 + self.blocks.len(),
+            "streaming state was built for a different model"
+        );
+        let StreamingState {
+            rings,
+            h_buf,
+            p_buf,
+            mem_buf,
+            lb_buf,
+            la_buf,
+            dnn_a,
+            dnn_b,
+            out_buf,
+        } = state;
+
+        self.fc1
+            .apply_into(feat_row, 1, idim, &mut h_buf[..h], true, false);
+        self.fc2
+            .apply_into(&h_buf[..h], 1, h, &mut p_buf[..p], true, false);
+        self.fsmn1.stream_frame(
+            &mut rings[0],
+            &mut lb_buf[..p],
+            &mut la_buf[..p],
+            &p_buf[..p],
+            &mut mem_buf[..p],
+            false,
+        );
+        for (i, block) in self.blocks.iter().enumerate() {
+            block
+                .fc1
+                .apply_into(&mem_buf[..p], 1, p, &mut h_buf[..h], true, false);
+            block
+                .fc2
+                .apply_into(&h_buf[..h], 1, h, &mut p_buf[..p], false, false);
+            block.fsmn.stream_frame(
+                &mut rings[i + 1],
+                &mut lb_buf[..p],
+                &mut la_buf[..p],
+                &p_buf[..p],
+                &mut mem_buf[..p],
+                true,
+            );
+        }
+
+        // Head: dnns ping-pong between `dnn_a` / `dnn_b`, then the out layer.
+        dnn_a[..p].copy_from_slice(&mem_buf[..p]);
+        let mut cur_dim = p;
+        let mut in_a = true;
+        for d in &self.dnn_layers {
+            let d_out = d.out_dim();
+            if in_a {
+                d.apply_into(&dnn_a[..cur_dim], 1, cur_dim, &mut dnn_b[..d_out], true, false);
+            } else {
+                d.apply_into(&dnn_b[..cur_dim], 1, cur_dim, &mut dnn_a[..d_out], true, false);
+            }
+            cur_dim = d_out;
+            in_a = !in_a;
+        }
+        if in_a {
+            self.out
+                .apply_into(&dnn_a[..cur_dim], 1, cur_dim, &mut out_buf[..odim], false, false);
+        } else {
+            self.out
+                .apply_into(&dnn_b[..cur_dim], 1, cur_dim, &mut out_buf[..odim], false, false);
+        }
+        for v in out_buf[..odim].iter_mut() {
+            *v = sigmoid(*v);
+        }
+    }
+
+    /// One frame of real-time streaming for `odim == 1` models. Zero heap
+    /// traffic once `state` exists.
+    pub fn forward_streaming_frame(&self, feat_row: &[f32], state: &mut StreamingState) -> f32 {
+        assert_eq!(
+            self.meta.odim, 1,
+            "forward_streaming_frame needs odim == 1, got {}",
+            self.meta.odim
+        );
+        self.frame_into(feat_row, state);
+        state.out_buf[0]
+    }
+
+    /// [`Self::forward_streaming_frame`] over `t_max` contiguous feature rows,
+    /// appending `t_max * odim` probabilities to `out_probs`.
+    pub fn forward_streaming_slice(
+        &self,
+        feat: &[f32],
+        t_max: usize,
+        state: &mut StreamingState,
+        out_probs: &mut Vec<f32>,
+    ) {
+        let (idim, odim) = (self.meta.idim, self.meta.odim);
+        assert_eq!(
+            feat.len(),
+            t_max * idim,
+            "forward_streaming_slice: feat is not t_max*idim"
+        );
+        out_probs.reserve(t_max * odim);
+        for t in 0..t_max {
+            self.frame_into(&feat[t * idim..(t + 1) * idim], state);
+            out_probs.extend_from_slice(&state.out_buf[..odim]);
+        }
+    }
+
+    /// Total causal receptive field of the FSMN stack: the number of past
+    /// frames a single output frame can reach once every layer has its full
+    /// lookback padding.
+    fn causal_halo(&self) -> usize {
+        self.fsmn1.lookback_padding
+            + self
+                .blocks
+                .iter()
+                .map(|b| b.fsmn.lookback_padding)
+                .sum::<usize>()
+    }
+
+    /// Batched forward that is exactly equivalent to feeding the file through
+    /// [`Self::forward_streaming_frame`] from a [`StreamingState::reset`] state,
+    /// for causal models (`meta.n2 == 0`).
+    ///
+    /// A frame's output depends only on `[t - halo, t]` (`halo` = the summed
+    /// lookback padding of all FSMN layers), so splitting into
+    /// `chunk_frames`-sized chunks, re-feeding each chunk the `halo` frames
+    /// before it, and keeping only the chunk's own output rows reproduces the
+    /// frame-by-frame probabilities with no boundary error — while running the
+    /// model in multi-core batched mode instead of one frame per call.
+    ///
+    /// Models with lookahead (`meta.n2 > 0`) are not causal in that sense and
+    /// fall back to the unchunked forward.
+    pub fn forward_causal_chunked(
+        &self,
+        feat: &[f32],
+        t_max: usize,
+        chunk_frames: usize,
+    ) -> Array2<f32> {
+        let (idim, odim) = (self.meta.idim, self.meta.odim);
+        if t_max == 0 {
+            return Array2::zeros((0, odim));
+        }
+        assert_eq!(
+            feat.len(),
+            t_max * idim,
+            "forward_causal_chunked: feat is not t_max*idim"
+        );
+        let chunk_frames = chunk_frames.max(1);
+        if self.meta.n2 > 0 || t_max <= chunk_frames {
+            return self.forward_slice_with_parallelism(feat, t_max, true);
+        }
+
+        let halo = self.causal_halo();
+        let num_chunks = t_max.div_ceil(chunk_frames);
+        let mut out = vec![0.0f32; t_max * odim];
+        // One chunk per worker when there are enough chunks to go around;
+        // otherwise split each chunk's frames across workers instead. Both
+        // choose by size only, never by arithmetic.
+        let outer_parallel = num_chunks >= (rayon::current_num_threads() / 2).max(2);
+        let fill = |ci: usize, dst: &mut [f32], inner_parallel: bool| {
+            let start = ci * chunk_frames;
+            let end = (start + chunk_frames).min(t_max);
+            let slice_start = start.saturating_sub(halo);
+            let n = end - slice_start;
+            let rows = self.forward_slice_with_parallelism(
+                &feat[slice_start * idim..end * idim],
+                n,
+                inner_parallel,
+            );
+            let keep = end - start;
+            let skip = (start - slice_start) * odim;
+            dst[..keep * odim]
+                .copy_from_slice(&rows.as_slice().expect("freshly allocated")[skip..]);
+        };
+        if outer_parallel {
+            out.par_chunks_mut(chunk_frames * odim)
+                .enumerate()
+                .for_each(|(ci, dst)| fill(ci, dst, false));
+        } else {
+            for (ci, dst) in out.chunks_mut(chunk_frames * odim).enumerate() {
+                fill(ci, dst, true);
+            }
+        }
+        Array2::from_shape_vec((t_max, odim), out).expect("chunked output shape")
+    }
 }
 
 fn read_arr1<R: Read + Seek>(npz: &mut NpzReader<R>, key: &str) -> Result<Array1<f32>> {
@@ -929,6 +1487,51 @@ fn relu_inplace(mut x: Array2<f32>) -> Array2<f32> {
 
 fn sigmoid(x: f32) -> f32 {
     1.0 / (1.0 + (-x).exp())
+}
+
+/// `acc += w * src` over one contiguous row. The 128-wide case is re-typed to
+/// fixed-size arrays so LLVM drops the bounds checks and vectorises it.
+#[inline]
+fn row_mac(acc: &mut [f32], w: &[f32], src: &[f32]) {
+    debug_assert_eq!(acc.len(), w.len());
+    debug_assert_eq!(acc.len(), src.len());
+    if let (Ok(acc), Ok(w), Ok(src)) = (
+        <&mut [f32; 128]>::try_from(&mut *acc),
+        <&[f32; 128]>::try_from(w),
+        <&[f32; 128]>::try_from(src),
+    ) {
+        for c in 0..128 {
+            acc[c] += w[c] * src[c];
+        }
+    } else {
+        for ((a, w), s) in acc.iter_mut().zip(w.iter()).zip(src.iter()) {
+            *a += w * s;
+        }
+    }
+}
+
+/// `dst = (src + lb) + la`, or `dst += (src + lb) + la` when `add_to_dst`.
+#[inline]
+fn row_combine(dst: &mut [f32], src: &[f32], lb: &[f32], la: &[f32], add_to_dst: bool) {
+    debug_assert_eq!(dst.len(), src.len());
+    debug_assert_eq!(dst.len(), lb.len());
+    debug_assert_eq!(dst.len(), la.len());
+    if let (Ok(dst), Ok(src), Ok(lb), Ok(la)) = (
+        <&mut [f32; 128]>::try_from(&mut *dst),
+        <&[f32; 128]>::try_from(src),
+        <&[f32; 128]>::try_from(lb),
+        <&[f32; 128]>::try_from(la),
+    ) {
+        for c in 0..128 {
+            let v = (src[c] + lb[c]) + la[c];
+            dst[c] = if add_to_dst { dst[c] + v } else { v };
+        }
+    } else {
+        for (((d, s), lb), la) in dst.iter_mut().zip(src.iter()).zip(lb.iter()).zip(la.iter()) {
+            let v = (s + lb) + la;
+            *d = if add_to_dst { *d + v } else { v };
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1153,6 +1756,118 @@ mod tests {
             out = relu_inplace(d.apply(&out));
         }
         model.out.apply(&out).mapv(sigmoid)
+    }
+
+    const SV_META: &[u8] = include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/model/stream_vad/weights.npz.meta.json"
+    ));
+    const SV_WEIGHTS: &[u8] = include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/model/stream_vad/weights.npz"
+    ));
+
+    fn sv_model() -> DetectModel {
+        DetectModel::from_embedded(SV_META, SV_WEIGHTS).expect("embedded Stream-VAD weights")
+    }
+
+    fn pseudo_feat(t_max: usize, idim: usize, seed: u32) -> Vec<f32> {
+        let mut seed = seed;
+        (0..t_max * idim).map(|_| lcg(&mut seed)).collect()
+    }
+
+    #[test]
+    fn streaming_state_matches_forward_streaming() {
+        // The reusable `StreamingState` path must reproduce the original
+        // per-frame `forward_streaming` call frame for frame, and must do so
+        // again after `reset` (which rewinds without reallocating).
+        let model = sv_model();
+        let (t_max, idim) = (300usize, model.meta.idim);
+        let flat = pseudo_feat(t_max, idim, 0x5eed_1234);
+
+        // Reference: one `forward_streaming` call per frame, cache carried over.
+        let mut caches: Vec<Option<Array2<f32>>> = vec![None; model.meta.r];
+        let mut want = Vec::with_capacity(t_max);
+        for t in 0..t_max {
+            let one = Array2::from_shape_vec((1, idim), flat[t * idim..(t + 1) * idim].to_vec())
+                .expect("one-row feature matrix");
+            let (probs, new_caches) = model.forward_streaming(&one, &caches);
+            caches = new_caches;
+            want.push(probs[[0, 0]]);
+        }
+
+        let mut state = model.new_streaming_state();
+        for pass in 0..2 {
+            let mut got = Vec::with_capacity(t_max);
+            for t in 0..t_max {
+                got.push(model.forward_streaming_frame(
+                    &flat[t * idim..(t + 1) * idim],
+                    &mut state,
+                ));
+            }
+            for (t, (g, w)) in got.iter().zip(want.iter()).enumerate() {
+                assert!(
+                    (g - w).abs() < 1e-5,
+                    "pass {pass} frame {t}: streaming state {g} vs forward_streaming {w}"
+                );
+            }
+            state.reset();
+        }
+    }
+
+    #[test]
+    fn forward_causal_chunked_matches_frame_by_frame() {
+        // A chunked batched forward must produce exactly the probabilities a
+        // frame-by-frame stream produces, even when `chunk_frames` is far
+        // smaller than the model's lookback halo (so every chunk after the
+        // first gets its context from re-fed overlapping frames).
+        let model = sv_model();
+        assert_eq!(model.meta.n2, 0, "Stream-VAD is the causal case");
+        let (t_max, idim, odim) = (400usize, model.meta.idim, model.meta.odim);
+        let halo = model.causal_halo();
+        assert!(halo > 0, "FSMN lookback padding must be non-zero");
+        let flat = pseudo_feat(t_max, idim, 0x0bad_c0de);
+
+        let mut state = model.new_streaming_state();
+        let mut want = Vec::with_capacity(t_max);
+        for t in 0..t_max {
+            want.push(model.forward_streaming_frame(
+                &flat[t * idim..(t + 1) * idim],
+                &mut state,
+            ));
+        }
+
+        // 64 frames per chunk < halo, so consecutive chunks overlap heavily.
+        let chunked = model.forward_causal_chunked(&flat, t_max, 64);
+        assert_eq!(chunked.shape(), &[t_max, odim]);
+        for (t, w) in want.iter().enumerate() {
+            assert!(
+                (chunked[[t, 0]] - w).abs() < 1e-5,
+                "frame {t}: chunked {} vs frame-by-frame {w} (halo={halo})",
+                chunked[[t, 0]]
+            );
+        }
+
+        // The result must not depend on the chunk size either.
+        let big = model.forward_causal_chunked(&flat, t_max, t_max);
+        for t in 0..t_max {
+            assert!(
+                (chunked[[t, 0]] - big[[t, 0]]).abs() < 1e-5,
+                "frame {t}: chunk size changed the output ({} vs {})",
+                chunked[[t, 0]],
+                big[[t, 0]]
+            );
+        }
+
+        // Lookahead models are not causal: they must fall back to the plain
+        // batched forward rather than silently haloing.
+        let vad = DetectModel::from_embedded(EMBED_META, EMBED_WEIGHTS).expect("embedded VAD");
+        assert!(vad.meta.n2 > 0);
+        let (t_vad, idim_vad) = (100usize, vad.meta.idim);
+        let vad_feat = pseudo_feat(t_vad, idim_vad, 0x1234_abcd);
+        let fallback = vad.forward_causal_chunked(&vad_feat, t_vad, 32);
+        let plain = vad.forward_slice_with_parallelism(&vad_feat, t_vad, true);
+        assert_eq!(fallback, plain);
     }
 
     #[test]

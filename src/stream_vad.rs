@@ -15,12 +15,20 @@
 use crate::audio::read_wav_and_resample_to_16k;
 use crate::cmvn::Cmvn;
 use crate::fbank::{FRAME_LENGTH_SAMPLES, FbankExtractor};
-use crate::model::DetectModel;
+use crate::model::{DetectModel, StreamingState};
 use crate::postprocess::{StreamVadConfig, StreamVadFrameResult, StreamVadPostprocessor};
 use anyhow::{Result, bail};
-use ndarray::{Array2, s};
+use ndarray::Array2;
 use serde::Serialize;
 use std::path::Path;
+
+/// Whole-file frames per batched chunk for [`StreamVad::detect_full`].
+///
+/// Chunks only exist so a very long file never materialises a single
+/// multi-million-frame aligned block. The result is independent of this
+/// number: each chunk is fed the halo of frames its outputs depend on (see
+/// [`DetectModel::forward_causal_chunked`]). 16384 frames ≈ 164 s of audio.
+const CAUSAL_CHUNK_FRAMES: usize = 16_384;
 
 const EMBED_SV_META: &[u8] = include_bytes!(concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -41,7 +49,8 @@ pub struct StreamVad {
     cmvn: Cmvn,
     fbank: FbankExtractor,
     postprocessor: StreamVadPostprocessor,
-    model_caches: Vec<Option<Array2<f32>>>,
+    /// Caller-owned FSMN lookback rings + scratch: no per-frame allocation.
+    state: StreamingState,
 }
 
 impl StreamVad {
@@ -57,7 +66,7 @@ impl StreamVad {
 
     pub fn with_config(cfg: StreamVadConfig) -> Result<Self> {
         let model = DetectModel::from_embedded(EMBED_SV_META, EMBED_SV_WEIGHTS_NPZ)?;
-        let n_layers = model.meta.r;
+        let state = model.new_streaming_state();
         let cmvn = Cmvn::from_json_str(EMBED_SV_CMVN_JSON)?;
         let fbank = FbankExtractor::new(model.meta.idim);
         let pp = StreamVadPostprocessor::new(cfg.clone());
@@ -66,23 +75,21 @@ impl StreamVad {
             cmvn,
             fbank,
             postprocessor: pp,
-            model_caches: vec![None; n_layers],
+            state,
         })
     }
 
     /// Reset all streaming state: model caches + postprocessor state.
     /// Mirrors `FireRedStreamVad.reset`.
     pub fn reset(&mut self) {
-        for c in &mut self.model_caches {
-            *c = None;
-        }
+        self.state.reset();
         self.postprocessor.reset();
     }
 
     /// Process exactly 400 mono 16 kHz samples (one frame). The frame is
-    /// fbank-extracted, CMVN-normalised, fed through the model with the
-    /// internal cache, and the resulting single-frame probability is passed
-    /// to the streaming postprocessor.
+    /// fbank-extracted and CMVN-normalised in one pass, fed through the model
+    /// with the internal ring buffer, and the resulting single-frame
+    /// probability is passed to the streaming postprocessor.
     pub fn detect_frame(&mut self, audio_frame: &[f32]) -> Result<StreamVadFrameResult> {
         if audio_frame.len() != FRAME_LENGTH_SAMPLES {
             bail!(
@@ -91,13 +98,10 @@ impl StreamVad {
                 audio_frame.len()
             );
         }
-        let mut feat = self.fbank.extract(audio_frame)?;
-        self.cmvn.apply(&mut feat)?;
-        // feat has shape [1, idim] for a single frame input.
-        let (probs, new_caches) = self.model.forward_streaming(&feat, &self.model_caches);
-        self.model_caches = new_caches;
-        // probs is [1, odim] with odim=1 for stream VAD; take [0,0].
-        let raw = probs[[0, 0]];
+        let feat = self.fbank.extract_with_cmvn(audio_frame, &self.cmvn)?;
+        // A single 400-sample frame yields exactly one [1, idim] row.
+        let feat_row = feat.as_slice().expect("fbank output is standard layout");
+        let raw = self.model.forward_streaming_frame(feat_row, &mut self.state);
         Ok(self.postprocessor.process_one_frame(raw))
     }
 
@@ -119,6 +123,13 @@ impl StreamVad {
     /// Process a whole audio file from disk, returning both the per-frame
     /// results and the aggregated `{dur, timestamps}` JSON shape that matches
     /// `FireRedStreamVad.detect_full` upstream.
+    ///
+    /// The features for the whole file are extracted once, then the model runs
+    /// batched over causal chunks ([`DetectModel::forward_causal_chunked`]),
+    /// which yields the same per-frame probabilities a frame-by-frame stream
+    /// would (the model has no lookahead), just far faster. Those raw
+    /// probabilities are then fed one at a time to the streaming
+    /// postprocessor, exactly like [`Self::detect_frame`] does.
     pub fn detect_full<P: AsRef<Path>>(
         &mut self,
         path: P,
@@ -127,19 +138,22 @@ impl StreamVad {
         let audio = read_wav_and_resample_to_16k(path.as_ref())?;
         let wav_path = path.as_ref().to_string_lossy().into_owned();
         let dur = audio.samples_16k_mono.len() as f32 / 16_000.0;
-        // Extract features for the whole file in one shot (deterministic
-        // snip_edges fbank). Then iterate frames one-by-one through the
-        // streaming model+postprocessor so the per-frame result exactly tracks
-        // a frame-by-frame real-time stream.
-        let mut feat = self.fbank.extract(&audio.samples_16k_mono)?;
-        self.cmvn.apply(&mut feat)?;
-        let mut results = Vec::with_capacity(feat.nrows());
-        for t in 0..feat.nrows() {
-            let one = feat.slice(s![t..t + 1, ..]).to_owned();
-            let (probs, new_caches) = self.model.forward_streaming(&one, &self.model_caches);
-            self.model_caches = new_caches;
-            let raw = probs[[0, 0]];
-            results.push(self.postprocessor.process_one_frame(raw));
+        let feat = self
+            .fbank
+            .extract_with_cmvn(&audio.samples_16k_mono, &self.cmvn)?;
+        let total = feat.nrows();
+        let probs = if total == 0 {
+            Array2::zeros((0, self.model.meta.odim))
+        } else {
+            self.model.forward_causal_chunked(
+                feat.as_slice().expect("fbank output is standard layout"),
+                total,
+                CAUSAL_CHUNK_FRAMES,
+            )
+        };
+        let mut results = Vec::with_capacity(total);
+        for t in 0..total {
+            results.push(self.postprocessor.process_one_frame(probs[[t, 0]]));
         }
         let timestamps = Self::results_to_timestamps(&results);
         self.reset();
@@ -183,4 +197,127 @@ pub struct StreamVadOutput {
     pub dur: f32,
     pub timestamps: Vec<(f32, f32)>,
     pub wav_path: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fbank::FRAME_SHIFT_SAMPLES;
+    use hound::{SampleFormat, WavSpec, WavWriter};
+    use std::f32::consts::PI;
+
+    /// Deterministic pseudo-random floats in [-0.5, 0.5).
+    fn lcg(state: &mut u32) -> f32 {
+        *state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        ((*state >> 8) as f32 / 16_777_216.0) - 0.5
+    }
+
+    /// Speech-like synthetic signal: alternating 0.5 s tone bursts and quiet
+    /// gaps, so the postprocessor has real speech and silence runs to decide
+    /// on (start / end events, several segments).
+    fn synth_samples(n: usize) -> Vec<f32> {
+        let mut seed = 0x1234_5678u32;
+        (0..n)
+            .map(|i| {
+                let t = i as f32 / 16_000.0;
+                let loud = ((t / 0.5) as usize) % 2 == 0;
+                let env = if loud { 1.0f32 } else { 0.02 };
+                let tone =
+                    (2.0 * PI * 220.0 * t).sin() + 0.5 * (2.0 * PI * 900.0 * t).sin();
+                env * (0.5 * tone + 0.05 * lcg(&mut seed))
+            })
+            .collect()
+    }
+
+    fn write_wav(path: &Path, samples: &[f32]) {
+        let spec = WavSpec {
+            channels: 1,
+            sample_rate: 16_000,
+            bits_per_sample: 16,
+            sample_format: SampleFormat::Int,
+        };
+        let mut writer = WavWriter::create(path, spec).expect("create temp wav");
+        for s in samples {
+            writer
+                .write_sample((s.clamp(-1.0, 1.0) * 32767.0).round() as i16)
+                .expect("write temp wav sample");
+        }
+        writer.finalize().expect("finalize temp wav");
+    }
+
+    #[test]
+    fn detect_full_matches_frame_by_frame_stream() {
+        // `detect_full` extracts fbank frames on a 160-sample hop and runs the
+        // model over the whole file in causal chunks; feeding `detect_frame`
+        // the same windows in order must produce identical results.
+        let n_frames = 200usize;
+        let n_samples = FRAME_LENGTH_SAMPLES + (n_frames - 1) * FRAME_SHIFT_SAMPLES;
+        let synth = synth_samples(n_samples);
+        let path = std::env::temp_dir().join(format!(
+            "fireredvad_stream_vad_parity_{}.wav",
+            std::process::id()
+        ));
+        write_wav(&path, &synth);
+        // Feed the frame-by-frame stream the samples exactly as the whole-file
+        // path sees them (16-bit quantisation through the wav writer).
+        let samples = read_wav_and_resample_to_16k(&path)
+            .expect("read temp wav")
+            .samples_16k_mono;
+        assert_eq!(samples.len(), n_samples, "unexpected sample count");
+
+        let mut sv = StreamVad::from_pretrained().expect("StreamVad::from_pretrained");
+        let (full, out) = sv.detect_full(&path).expect("detect_full");
+
+        sv.reset();
+        let mut streamed = Vec::with_capacity(n_frames);
+        for t in 0..n_frames {
+            let start = t * FRAME_SHIFT_SAMPLES;
+            streamed.push(
+                sv.detect_frame(&samples[start..start + FRAME_LENGTH_SAMPLES])
+                    .expect("detect_frame"),
+            );
+        }
+        let _ = std::fs::remove_file(&path);
+
+        assert_eq!(full.len(), n_frames, "unexpected frame count from detect_full");
+        assert_eq!(streamed.len(), n_frames);
+        assert!(
+            full.iter().any(|f| f.is_speech) && full.iter().any(|f| !f.is_speech),
+            "the synthetic signal must exercise both speech and silence"
+        );
+        assert_eq!(
+            out.timestamps,
+            StreamVad::results_to_timestamps(&streamed),
+            "causal chunked timestamps differ from the frame-by-frame stream"
+        );
+        for (t, (a, b)) in full.iter().zip(streamed.iter()).enumerate() {
+            assert_eq!(a.frame_idx, b.frame_idx, "frame {t}");
+            assert!(
+                (a.raw_prob - b.raw_prob).abs() < 1e-5,
+                "frame {t}: raw_prob {} vs {}",
+                a.raw_prob,
+                b.raw_prob
+            );
+            assert!(
+                (a.smoothed_prob - b.smoothed_prob).abs() < 1e-5,
+                "frame {t}: smoothed_prob {} vs {}",
+                a.smoothed_prob,
+                b.smoothed_prob
+            );
+            assert_eq!(a.is_speech, b.is_speech, "frame {t}: is_speech");
+            assert_eq!(
+                a.is_speech_start, b.is_speech_start,
+                "frame {t}: is_speech_start"
+            );
+            assert_eq!(a.is_speech_end, b.is_speech_end, "frame {t}: is_speech_end");
+            assert_eq!(
+                a.speech_start_frame, b.speech_start_frame,
+                "frame {t}: speech_start_frame"
+            );
+            assert_eq!(
+                a.speech_end_frame, b.speech_end_frame,
+                "frame {t}: speech_end_frame"
+            );
+        }
+    }
 }

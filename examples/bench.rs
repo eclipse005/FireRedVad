@@ -25,14 +25,16 @@ use fireredvad::AedConfig;
 use fireredvad::Vad;
 use fireredvad::audio::read_wav_and_resample_to_16k;
 use fireredvad::cmvn::Cmvn;
-use fireredvad::fbank::FbankExtractor;
+use fireredvad::fbank::{FRAME_LENGTH_SAMPLES, FRAME_SHIFT_SAMPLES, FbankExtractor};
 use fireredvad::model::DetectModel;
 use fireredvad::postprocess::{VadConfig, VadPostprocessor, decision_to_segment, process_probs};
+use fireredvad::stream_vad::StreamVad;
 use fireredvad::vad::DEFAULT_CHUNK_MAX_FRAME;
 use ndarray::Array2;
 use rayon::prelude::*;
 use std::hint::black_box;
 use std::path::Path;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 /// One model's embedded assets (same bytes the library compiles in).
@@ -330,6 +332,97 @@ fn bench_aed(wav: &Path) {
     );
 }
 
+/// Frames fed through the real-time `detect_frame` path: 6000 x 10 ms = 60 s
+/// of audio, the length a live stream accumulates in a minute.
+const STREAM_FRAMES: usize = 6_000;
+
+/// StreamVAD: whole-file inference (batched over causal chunks) and real-time
+/// frame-by-frame throughput. Both numbers are for the same public API the CLI
+/// and a live microphone feed use.
+fn bench_stream_vad(wav: &Path) {
+    let audio = read_wav_and_resample_to_16k(wav).expect("read wav");
+    let samples = audio.samples_16k_mono;
+    let dur = samples.len() as f64 / 16_000.0;
+    // The windows `detect_frame` expects: 400 samples on a 160-sample hop, i.e.
+    // exactly the framing the whole-file path gets from fbank.
+    let hop_frames = if samples.len() >= FRAME_LENGTH_SAMPLES {
+        1 + (samples.len() - FRAME_LENGTH_SAMPLES) / FRAME_SHIFT_SAMPLES
+    } else {
+        0
+    };
+
+    let mut sv = StreamVad::from_pretrained().expect("StreamVad::from_pretrained");
+    let (warm, _) = sv.detect_full(wav).expect("warm-up detect_full");
+    let frames = warm.len();
+    black_box(&warm);
+
+    // One timed pass for the stage row, then median of 3 for the wall time.
+    let t = Instant::now();
+    let (results, _out) = sv.detect_full(wav).expect("detect_full");
+    let detect_full = t.elapsed();
+    black_box(&results);
+
+    let full_runs: Vec<Duration> = (0..3)
+        .map(|_| {
+            let t = Instant::now();
+            black_box(sv.detect_full(wav).expect("detect_full"));
+            t.elapsed()
+        })
+        .collect();
+    let total_full = median(full_runs);
+
+    println!(
+        "== StreamVad | {} | threads={} | dur={:.3}s | frames={} ==",
+        wav.display(),
+        rayon::current_num_threads(),
+        dur,
+        frames
+    );
+    println!("  {:<14}{:>10.2} ms", "detect_full", millis(detect_full));
+    println!(
+        "  {:<14}{:>10.2} ms   (median of 3, 1 warm-up)",
+        "total_full",
+        millis(total_full)
+    );
+    println!(
+        "  {:<14}{:>10.1} x",
+        "RTFx_full",
+        dur / total_full.as_secs_f64()
+    );
+
+    // Real-time path: same instance, rewound, one 400-sample window per call
+    // for a minute of audio.
+    if hop_frames == 0 {
+        println!("  {:<14}{:>10}", "detect_frame", "skipped (wav too short)");
+        println!();
+        return;
+    }
+    sv.reset();
+    let t = Instant::now();
+    for i in 0..STREAM_FRAMES {
+        let start = (i % hop_frames) * FRAME_SHIFT_SAMPLES;
+        black_box(
+            sv.detect_frame(&samples[start..start + FRAME_LENGTH_SAMPLES])
+                .expect("detect_frame"),
+        );
+    }
+    let per_frame = t.elapsed();
+    let stream_secs = STREAM_FRAMES as f64 * (FRAME_SHIFT_SAMPLES as f64 / 16_000.0);
+    println!(
+        "  {:<14}{:>10.1} us/frame  ({} frames = {:.1}s of audio)",
+        "detect_frame",
+        per_frame.as_secs_f64() * 1e6 / STREAM_FRAMES as f64,
+        STREAM_FRAMES,
+        stream_secs
+    );
+    println!(
+        "  {:<14}{:>10.1} x",
+        "RTFx_frame",
+        stream_secs / per_frame.as_secs_f64()
+    );
+    println!();
+}
+
 fn main() {
     println!(
         "fireredvad stage benchmark | rayon threads={}",
@@ -349,5 +442,20 @@ fn main() {
         bench_aed(&wav);
     } else {
         eprintln!("skip {} (not found)", wav.display());
+    }
+    // StreamVad: whole-file (causal batched) plus real-time frame-by-frame.
+    // Extra wavs (e.g. a 60 s clip) can be appended on the command line.
+    let mut sv_wavs: Vec<PathBuf> = ["en", "ja", "zh"]
+        .iter()
+        .map(|name| Path::new("tmp").join(format!("{name}.wav")))
+        .collect();
+    sv_wavs.push(Path::new("tmp").join("en_60s.wav"));
+    sv_wavs.extend(std::env::args().skip(1).map(PathBuf::from));
+    sv_wavs.retain(|p| p.is_file());
+    for wav in &sv_wavs {
+        bench_stream_vad(wav);
+    }
+    if sv_wavs.is_empty() {
+        eprintln!("skip StreamVad (no wav files found)");
     }
 }
